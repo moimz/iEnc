@@ -83,22 +83,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model = Self.model, model.isDirty else { return .terminateNow }
-        model.confirmDiscard { NSApp.reply(toApplicationShouldTerminate: true) }
-        // 취소를 누르면 confirmDiscard 가 아무것도 안 하므로, 시트가 닫힌 뒤 끝내기를 거둔다
-        DispatchQueue.main.async { [weak model] in
-            Self.cancelIfStillAsking(model)
-        }
+        // 고른 단추대로 답한다: 저장(성공)·저장 안 함 → 끝냄, 취소·저장 실패 → 안 끝냄
+        // (예전엔 창을 띄우자마자 "아직 바뀐 게 있으니 취소"로 먼저 답해 버려, 저장 안 함을 눌러도 안 꺼졌다 — 2026-12-12 사용자)
+        model.confirmDiscard(then: { NSApp.reply(toApplicationShouldTerminate: true) },
+                             cancelled: { NSApp.reply(toApplicationShouldTerminate: false) })
         return .terminateLater
-    }
-
-    /// 시트가 떠 있는 동안 기다렸다가, 끝내기로 이어지지 않았으면 끝내기를 거둔다
-    private static func cancelIfStillAsking(_ model: AppModel?) {
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { NSApp.reply(toApplicationShouldTerminate: false); return }
-        if window.attachedSheet != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { cancelIfStillAsking(model) }
-        } else if model?.isDirty == true {
-            NSApp.reply(toApplicationShouldTerminate: false)
-        }
     }
 }
 

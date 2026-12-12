@@ -260,8 +260,8 @@ extension AppModel {
         return nil
     }
 
-    /// 저장 안 한 변경이 있으면 저장할지 묻고 나서 action (취소하면 안 함)
-    func confirmDiscard(then action: @escaping () -> Void) {
+    /// 저장 안 한 변경이 있으면 저장할지 묻고 나서 action. 취소하거나 저장을 못 하면 cancelled
+    func confirmDiscard(then action: @escaping () -> Void, cancelled: (() -> Void)? = nil) {
         guard isDirty else { action(); return }
         let alert = NSAlert()
         alert.messageText = "\(projectTitle)의 변경 사항을 저장할까요?"
@@ -271,9 +271,9 @@ extension AppModel {
         alert.addButton(withTitle: "취소")
         let handle: (NSApplication.ModalResponse) -> Void = { [weak self] r in
             switch r {
-            case .alertFirstButtonReturn: self?.saveProject { if $0 { action() } }
+            case .alertFirstButtonReturn: self?.saveProject { if $0 { action() } else { cancelled?() } }
             case .alertSecondButtonReturn: action()
-            default: break
+            default: cancelled?()
             }
         }
         if let window = NSApp.keyWindow { alert.beginSheetModal(for: window, completionHandler: handle) } else { handle(alert.runModal()) }
