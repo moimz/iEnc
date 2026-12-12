@@ -1,6 +1,7 @@
 import Foundation
 
-/// 시험용 자동 변환: iEnc -open a b … -encode out=<폴더> name=<이름> codec=hevc q=60 group=joined …
+/// 시험용 자동 변환: iEnc -open a -open b -encode "out=<폴더>;name=<이름>;codec=hevc;q=60;group=joined;…"
+/// (값들은 ; 로 이어 한 인자로 — 따로 떨어진 인자는 AppKit 이 문서 열기로 받아 창이 안 뜰 수 있다, Ai.md 12번)
 /// 열린 영상마다 구간 하나(30% 지점부터 len 초)를 만들고 설정대로 변환한 뒤
 /// <폴더>/report.tsv 에 결과(상태·시간·크기·예상 크기·CPU 사용)를 한 줄 붙이고 앱을 닫는다
 enum EncodeTest {
@@ -8,9 +9,11 @@ enum EncodeTest {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-encode") else { return nil }
         var kv: [String: String] = [:]
-        for a in args[(i + 1)...] {
-            let p = a.split(separator: "=", maxSplits: 1).map(String.init)
-            if p.count == 2 { kv[p[0]] = p[1] }
+        for a in args[(i + 1)...].prefix(while: { !$0.hasPrefix("-") }) {
+            for item in a.split(separator: ";") {
+                let p = item.split(separator: "=", maxSplits: 1).map(String.init)
+                if p.count == 2 { kv[p[0]] = p[1] }
+            }
         }
         return kv
     }
@@ -50,6 +53,7 @@ enum EncodeTest {
             if let b = kv["abr"], let v = Int(b) { e.audioBitrate = v }
             switch kv["ch"] { case "mono": e.channels = .mono; case "source": e.channels = .source; default: break }
             e.normalizeLoudness = kv["loud"] == "1"
+            if kv["smooth"] == "0" { e.smoothCuts = false }
             switch kv["cont"] { case "mkv": e.container = .mkv; case "mov": e.container = .mov; default: break }
             if kv["group"] == "joined" { e.grouping = .joined }
             model.encode = e
@@ -58,6 +62,19 @@ enum EncodeTest {
                 model.clips.append(Clip(url: s.url, start: start, end: min(s.duration, start + len)))
             }
             if let g = kv["gain"], let v = Double(g), let first = model.clips.first { model.setGain(first.id, v) }
+            // 전환 효과 (모든 경계): trans=fade:1 (영상 효과:길이), atrans=dip:1 (소리 효과:길이), smooth=0
+            if let v = kv["trans"]?.split(separator: ":"), let kind = Transition.Video(rawValue: String(v[0])) {
+                for i in model.clips.indices {
+                    model.clips[i].transition.video = kind
+                    if v.count > 1, let d = Double(v[1]) { model.clips[i].transition.videoDuration = d }
+                }
+            }
+            if let v = kv["atrans"]?.split(separator: ":"), let kind = Transition.Audio(rawValue: String(v[0])) {
+                for i in model.clips.indices {
+                    model.clips[i].transition.audio = kind
+                    if v.count > 1, let d = Double(v[1]) { model.clips[i].transition.audioDuration = d }
+                }
+            }
             // tracks=2 · tracks=1,2 · tracks=none (1부터). 구간마다 다르게: tracks=2/1,2 (슬래시로 구간 순서대로)
             if let t = kv["tracks"] {
                 let per = t.split(separator: "/").map(String.init)

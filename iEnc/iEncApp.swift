@@ -3,6 +3,9 @@ import SwiftUI
 @main
 struct iEncApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+    /// 창이 하나라 모델도 하나: 창과 메뉴(새 프로젝트·저장…)가 같이 쓴다.
+    /// (메뉴가 FocusedValue 로 찾으면 앱이 앞에 오기 전엔 비어 있어 저장이 꺼져 있었다, 2026-12-12)
+    @State private var model = AppModel()
     init() {
         SaveLocation.migrate()
         // 자막 글꼴(나눔·마루부리): 이 앱에서만 쓰게 등록 (설정 › 자막)
@@ -12,16 +15,21 @@ struct iEncApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        // 단일 창: iEnc 는 창 하나에 프로젝트 하나. 창 그룹(WindowGroup)이면 .ienc 를 문서로 등록한 뒤
+        // 열기 요청마다 빈 "새 프로젝트" 창이 생기고 다음 실행 때 복원되며 쌓였다 (2026-12-12)
+        Window("iEnc", id: "main") {
             // 왼쪽 사이드바 210 · 본문 최소 500 · 인코딩 사이드바 310 (양쪽 사이드바는 폭 고정, 줄고 느는 건 본문만)
-            ContentView()
+            ContentView(model: model)
                 .frame(minWidth: 1030, minHeight: 640)
         }
         .defaultSize(width: 1560, height: 880)
         .commands {
             // 저장하지 않는 앱: 새 창 대신 "새 프로젝트" 로 모두 비운다
             CommandGroup(replacing: .newItem) {
-                NewProjectButton()
+                NewProjectButton(model: model)
+            }
+            CommandGroup(replacing: .saveItem) {
+                SaveProjectButtons(model: model)
             }
             // iEnc에 관하여: 기본 정보 창 대신 직접 만든 창 (오픈소스 고지, iRayer 와 같은 모양)
             CommandGroup(replacing: .appInfo) {
@@ -66,8 +74,31 @@ struct iEncApp: App {
 /// Finder "다음으로 열기"·Dock 에 끌어 놓기로 온 파일을 받는다. 여러 개를 고르면 한 번에 온다
 /// (SwiftUI onOpenURL 은 앱이 꺼진 상태에서 여러 파일을 열면 첫 파일만 받았다, 2026-11-27)
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// 창의 모델 (끌 때 저장 안 한 변경을 묻는다)
+    static weak var model: AppModel?
+
     func application(_ application: NSApplication, open urls: [URL]) {
         OpenInbox.shared.put(urls.filter(\.isFileURL))
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model = Self.model, model.isDirty else { return .terminateNow }
+        model.confirmDiscard { NSApp.reply(toApplicationShouldTerminate: true) }
+        // 취소를 누르면 confirmDiscard 가 아무것도 안 하므로, 시트가 닫힌 뒤 끝내기를 거둔다
+        DispatchQueue.main.async { [weak model] in
+            Self.cancelIfStillAsking(model)
+        }
+        return .terminateLater
+    }
+
+    /// 시트가 떠 있는 동안 기다렸다가, 끝내기로 이어지지 않았으면 끝내기를 거둔다
+    private static func cancelIfStillAsking(_ model: AppModel?) {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { NSApp.reply(toApplicationShouldTerminate: false); return }
+        if window.attachedSheet != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { cancelIfStillAsking(model) }
+        } else if model?.isDirty == true {
+            NSApp.reply(toApplicationShouldTerminate: false)
+        }
     }
 }
 
@@ -150,7 +181,7 @@ private struct GeneralSettings: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .foregroundStyle(folder.isEmpty ? .secondary : .primary)
-                            Button("고르기…") { choosingFolder = true }
+                            Button("선택…") { choosingFolder = true }
                         }
                     }
                 }
@@ -200,14 +231,41 @@ private struct GeneralSettings: View {
     }
 }
 
-/// 파일 › 새 프로젝트 (⌘N). 지금 창의 모델은 FocusedValue 로 받는다
+/// 파일 › 새 프로젝트 (⌘N) · 프로젝트 열기… · 최근 프로젝트
 private struct NewProjectButton: View {
-    @FocusedValue(\.appModel) private var model
+    var model: AppModel?
 
     var body: some View {
-        Button("새 프로젝트") { model?.askReset = true }
+        Button("새 프로젝트") { model?.newProject() }
             .keyboardShortcut("n", modifiers: .command)
             .disabled(model == nil)
+        Button("프로젝트 열기…") { model?.chooseProject() }
+            .keyboardShortcut("o", modifiers: [.command, .shift])
+            .disabled(model == nil)
+        Menu("최근 프로젝트") {
+            ForEach(NSDocumentController.shared.recentDocumentURLs, id: \.self) { url in
+                Button(url.deletingPathExtension().lastPathComponent) { model?.openProject(url) }
+            }
+            if !NSDocumentController.shared.recentDocumentURLs.isEmpty {
+                Divider()
+                Button("목록 삭제") { NSDocumentController.shared.clearRecentDocuments(nil) }
+            }
+        }
+        .disabled(model == nil)
+    }
+}
+
+/// 파일 › 저장 (⌘S) · 다른 이름으로 저장… (⇧⌘S)
+private struct SaveProjectButtons: View {
+    var model: AppModel?
+
+    var body: some View {
+        Button("저장") { model?.saveProject() }
+            .keyboardShortcut("s", modifiers: .command)
+            .disabled(model == nil || model?.isEmptyProject == true)
+        Button("다른 이름으로 저장…") { model?.saveProject(as: true) }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(model == nil || model?.isEmptyProject == true)
     }
 }
 

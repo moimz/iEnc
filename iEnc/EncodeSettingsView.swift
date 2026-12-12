@@ -18,7 +18,9 @@ struct EncodeSettingsView: View {
     /// 그 형식에 원본 그대로 담을 수 없는 코덱들
     private func misfits(_ c: EncodeSettings.Container) -> [String] { CopyCheck.misfits(c, clips: model.clips, settings: e, metas: model.metas) }
     /// 지금 설정으로는 변환할 수 없는 까닭
-    private var blocking: String? { model.clips.isEmpty ? nil : CopyCheck.blocking(clips: model.clips, settings: e, metas: model.metas) }
+    private var blocking: String? {
+        model.clips.isEmpty ? nil : model.projectBlocking?.text ?? CopyCheck.blocking(clips: model.encodeClips, settings: e, metas: model.metas)
+    }
 
     var body: some View {
         Form {
@@ -102,6 +104,8 @@ struct EncodeSettingsView: View {
                         ForEach(EncodeSettings.Channels.allCases) { Text($0.rawValue).tag($0) }
                     }
                     Toggle(isOn: s.normalizeLoudness) { InfoLabel("음량 균일화", Info.loudness) }
+                    Toggle(isOn: s.smoothCuts) { InfoLabel("구간 경계 부드럽게", Info.smoothCuts) }
+                        .disabled(e.grouping != .joined)
                 }
                 .disabled(!aac)
             }
@@ -152,7 +156,7 @@ struct EncodeSettingsView: View {
                     Spacer()
                     if model.estimating {
                         ProgressView().controlSize(.small)
-                        Text("어림하는 중").foregroundStyle(.secondary)
+                        Text("계산 중").foregroundStyle(.secondary)
                     } else if let bytes = model.estimate {
                         Text("약 \(FF.bytes(bytes))").monospacedDigit()
                     } else {
@@ -167,6 +171,11 @@ struct EncodeSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+                if model.projectBlocking?.canClamp == true {
+                    // 구간 값은 그대로 두고 이번 변환만 영상 안쪽으로 (영상 밖으로 완전히 벗어난 구간은 빠진다)
+                    Button("영상 범위만 변환") { model.clampOverflow = true }
+                        .controlSize(.small)
+                }
             }
             if model.isEncoding {
                 Button(role: .cancel) { model.cancelEncode() } label: {
@@ -191,6 +200,8 @@ struct EncodeSettingsView: View {
         .overlay(alignment: .top) { Divider() }
         .onChange(of: model.encode) { model.updateEstimate() }
         .onChange(of: model.clips) { model.updateEstimate() }
+        .onChange(of: model.clampOverflow) { model.updateEstimate() }
+        .onChange(of: model.sources.map(\.url)) { model.updateEstimate() }
     }
 }
 
@@ -204,7 +215,7 @@ private struct JobStatus: View {
             switch job.state {
             case .running:
                 HStack {
-                    Text((job.paused ? "멈춤" : "변환 중") + (job.outputs.count > 1 ? " (\(job.fileIndex + 1)/\(job.outputs.count))" : ""))
+                    Text((job.paused ? "일시 정지" : "변환 중") + (job.outputs.count > 1 ? " (\(job.fileIndex + 1)/\(job.outputs.count))" : ""))
                     if let left = job.remaining, !job.paused {
                         Text("\(FF.duration(left)) 남음").foregroundStyle(.secondary).monospacedDigit()
                     }
@@ -218,16 +229,16 @@ private struct JobStatus: View {
                 row("크기", "\(FF.bytes(job.bytes)) / " + (job.estimatedBytes.map { "예상 " + FF.bytes($0) } ?? "계산 중"))
                 if !job.speed.isEmpty { row("속도", job.speed) }
                 HStack {
-                    Toggle("효율 코어로만", isOn: $job.lowPriority)
+                    Toggle("효율 코어 전용", isOn: $job.lowPriority)
                         .toggleStyle(.checkbox)
                         .help("변환 도중에도 켜고 끌 수 있습니다. 켜면 다른 앱이 거의 안 느려지는 대신 변환이 15~20배 느려집니다")
                     Spacer()
-                    Button(job.paused ? "이어서" : "잠시 멈춤") { job.paused.toggle() }
+                    Button(job.paused ? "재개" : "일시 정지") { job.paused.toggle() }
                         .controlSize(.small)
                 }
                 .font(.caption)
             case .finished:
-                Label("변환 끝 · \(FF.duration(job.elapsed))", systemImage: "checkmark.circle.fill")
+                Label("변환 완료 · \(FF.duration(job.elapsed))", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                     .font(.callout.weight(.medium))
                 row("파일", "\(job.outputs.count)개 · \(FF.bytes(job.bytes))")
@@ -238,7 +249,7 @@ private struct JobStatus: View {
                 }
                 .controlSize(.small)
             case .cancelled:
-                Label("취소했습니다", systemImage: "xmark.circle").foregroundStyle(.secondary).font(.callout)
+                Label("변환 취소됨", systemImage: "xmark.circle").foregroundStyle(.secondary).font(.callout)
             case .failed(let message):
                 Label("변환 실패", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.callout.weight(.medium))
                 Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(4)
@@ -331,7 +342,13 @@ enum Info {
     구간마다 파일 하나로 만들 땐 구간마다 원래 비율을 그대로 지킵니다 (해상도를 1080p 로 하면 4:3 영상은 1440×1080).
     """
 
-    static let loudness = """
+    static let smoothCuts = """
+    **모든 구간을 한 파일로 합칠 때**, 구간 경계마다 소리를 아주 짧게(0.025초) 줄였다 키웁니다.
+
+    소리를 중간에서 잘라 이으면 경계에서 "틱" 하는 잡음이 날 때가 많은데, 이를 없앱니다. 귀로는 페이드로 들리지 않을 만큼 짧습니다. 경계마다 따로 정한 전환 효과(⚙)가 있으면 그 효과를 따릅니다.
+    """
+
+        static let loudness = """
     **구간마다 다른 소리 크기를 비슷하게 맞춥니다** (방송 기준 음량, ffmpeg loudnorm).
 
     여러 영상에서 자른 구간을 이어 볼 때 어떤 곳은 크고 어떤 곳은 작은 걸 줄여 줍니다. 타임라인에서 구간마다 맞춘 음량(dB)을 먼저 적용한 뒤 맞춥니다.

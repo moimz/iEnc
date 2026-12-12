@@ -13,6 +13,15 @@ struct FileAssociationSettings: View {
     var body: some View {
         Form {
             Section {
+                LabeledContent(".ienc") {
+                    Text("iEnc 프로젝트 · 기본 앱").foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("프로젝트 파일")
+            } footer: {
+                Text("iEnc 가 저장한 프로젝트 파일은 더블클릭하면 iEnc 로 열립니다.")
+            }
+            Section {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 58), spacing: 6)], alignment: .leading, spacing: 6) {
                     ForEach(Self.extensions, id: \.self) { ext in
                         Text(".\(ext)")
@@ -29,8 +38,8 @@ struct FileAssociationSettings: View {
                 Text("Finder 에서 위 확장자의 파일을 우클릭하면 다음으로 열기… 메뉴에 iEnc 가 나옵니다.\n단, 기본 앱으로 설정하지는 않으므로 파일을 더블클릭해 여는 동작에는 영향을 주지 않습니다.")
             }
             Section {
-                LabeledContent("다음으로 열기에 안 보이면") {
-                    Button(registered ? "다시 알렸습니다" : "Finder 에 다시 알리기") {
+                LabeledContent("다음으로 열기 등록") {
+                    Button(registered ? "등록 완료" : "다시 등록") {
                         // LaunchServices 에 이 앱을 다시 등록 (앱을 옮긴 뒤 목록에 늦게 나올 때)
                         LSRegisterURL(Bundle.main.bundleURL as CFURL, true)
                         registered = true

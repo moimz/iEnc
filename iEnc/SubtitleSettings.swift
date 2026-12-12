@@ -125,10 +125,10 @@ struct SubtitleSections: View {
                     } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
-                        .help("외부 자막 빼기")
+                        .help("외부 자막 제거")
                 }
             } else {
-                Button("고르기…") { pickingFor = clip.id }
+                Button("선택…") { pickingFor = clip.id }
                     .help("SMI · SRT · ASS · VTT 같은 자막 파일")
             }
         } label: {

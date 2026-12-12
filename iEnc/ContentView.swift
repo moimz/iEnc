@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 
 /// 창: 왼쪽 사이드바(불러온 영상) · 본문 [미리보기 | 영상 정보] / 구간 선택 바 / 타임라인(자른 구간) · 오른쪽 사이드바(인코딩 설정)
 struct ContentView: View {
-    @State private var model = AppModel()
+    /// 앱이 들고 있는 단 하나의 모델 (메뉴도 같은 것을 쓴다)
+    @Bindable var model: AppModel
     @FocusState private var focused: Bool
     @AppStorage("hardwareDecoding") private var hardware = false
     @AppStorage("showEncode") private var showEncode = true
@@ -19,7 +20,8 @@ struct ContentView: View {
         } detail: {
             detail
         }
-        .navigationTitle(model.url?.lastPathComponent ?? "새 프로젝트")
+        .navigationTitle(model.projectTitle)
+        .navigationSubtitle(model.url?.lastPathComponent ?? "")
         .focusedSceneValue(\.appModel, model)
         // Finder 다음으로 열기 · Dock 에 끌어 놓기: 앱 대리자가 받아 둔 파일을 이 창이 가져간다
         .onAppear { takeOpened() }
@@ -30,21 +32,27 @@ struct ContentView: View {
         .onChange(of: model.url) { old, new in
             if old == nil && new != nil { showInfo = true }
         }
-        .onChange(of: model.askReset) {
-            // 비어 있으면 묻지 않고 바로
-            if model.askReset && model.isEmptyProject { model.resetProject(); model.askReset = false }
+        .alert("파일을 찾을 수 없습니다", isPresented: Binding(get: { model.revealFailed != nil }, set: { if !$0 { model.revealFailed = nil } }), presenting: model.revealFailed) { _ in
+            Button("확인") { }
+        } message: { url in
+            Text(url.path)
         }
-        .alert("새 프로젝트를 시작할까요?", isPresented: Binding(get: { model.askReset && !model.isEmptyProject }, set: { model.askReset = $0 })) {
-            Button("새 프로젝트", role: .destructive) { model.resetProject() }
-            Button("취소", role: .cancel) { }
-        } message: {
-            Text("불러온 영상 목록과 자른 구간이 모두 지워집니다. 인코딩 설정은 그대로입니다.")
+        .alert("iEnc", isPresented: Binding(get: { model.projectError != nil }, set: { if !$0 { model.projectError = nil } }), presenting: model.projectError) { _ in
+            Button("확인") { }
+        } message: { text in
+            Text(text)
         }
+        // 저장 안 한 변경: 창 닫기 단추의 점 (맥 문서 앱과 같게)
+        .background(WindowEdited(edited: model.isDirty))
+        .onAppear { AppDelegate.model = model }
     }
 
     private func takeOpened() {
         let urls = OpenInbox.shared.take()
-        if !urls.isEmpty { model.importFiles(urls) }
+        // .ienc 는 프로젝트로 열고(마지막 것), 영상은 지금처럼 목록에
+        if let project = urls.last(where: { $0.pathExtension.lowercased() == "ienc" }) { model.openProject(project) }
+        let videos = urls.filter { $0.pathExtension.lowercased() != "ienc" }
+        if !videos.isEmpty { model.importFiles(videos) }
     }
 
     private var detail: some View {
@@ -60,14 +68,14 @@ struct ContentView: View {
                     Button { showInfo.toggle() } label: {
                         Label("영상 정보", systemImage: "info.circle")
                     }
-                    .help("영상 정보 보이기·숨기기")
+                    .help("영상 정보 표시·숨김")
                     .disabled(model.url == nil)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button { showEncode.toggle() } label: {
                         Label("인코딩 설정", systemImage: "sidebar.right")
                     }
-                    .help("인코딩 설정 열기·닫기")
+                    .help("인코딩 설정 표시·숨김")
                 }
             }
             .focusable()
@@ -125,6 +133,31 @@ struct ContentView: View {
                     if let i = args.firstIndex(of: "-select"), i + 1 < args.count, let n = Int(args[i + 1]), model.clips.indices.contains(n) {
                         model.selectedClipID = model.clips[n].id
                     }
+                    // -joined: 한 파일로 · -trans <영상효과>:<길이> (모든 경계) · -transsheet <경계 번호> · -saveto <.ienc 경로>
+                    if args.contains("-joined") { model.encode.grouping = .joined }
+                    if let i = args.firstIndex(of: "-trans"), i + 1 < args.count {
+                        let p = args[i + 1].split(separator: ":")
+                        if let v = Transition.Video(rawValue: String(p[0])) {
+                            for k in model.clips.indices {
+                                model.clips[k].transition.video = v
+                                if p.count > 1, let d = Double(p[1]) { model.clips[k].transition.videoDuration = d }
+                            }
+                        }
+                    }
+                    if let i = args.firstIndex(of: "-transsheet"), i + 1 < args.count, let n = Int(args[i + 1]), model.clips.indices.contains(n) {
+                        model.editingTransition = model.clips[n].id
+                    }
+                    if let i = args.firstIndex(of: "-saveto"), i + 1 < args.count {
+                        model.write(to: URL(fileURLWithPath: args[i + 1]))
+                    }
+                }
+            }
+            // 시험용 영상 교체: -replace <목록 번호> -replacewith <파일> (프로젝트를 연 뒤에)
+            if let i = args.firstIndex(of: "-replace"), i + 1 < args.count, let n = Int(args[i + 1]),
+               let j = args.firstIndex(of: "-replacewith"), j + 1 < args.count {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                    model.projectError = nil
+                    if model.sources.indices.contains(n) { model.replaceSource(model.sources[n], with: URL(fileURLWithPath: args[j + 1])) }
                 }
             }
             // 원본 그대로 검사 화면 보기용: 연 영상들마다 구간 하나 + 원본 그대로 (뒤에 joined 를 주면 한 파일로)
@@ -299,7 +332,7 @@ struct CutActions: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut("k", modifiers: .command)
-                .help("지금 구간을 타임라인 끝에 넣습니다 (⌘K)")
+                .help("선택 구간을 타임라인 끝에 추가 (⌘K)")
             }
         }
         .disabled(model.duration <= 0)
@@ -321,7 +354,7 @@ struct AudioTrackButton: View {
             Label("오디오 트랙 설정", systemImage: included.isEmpty ? "speaker.slash" : "speaker.wave.2")
                 .lineLimit(1)
         }
-        .help("미리보기로 들을 오디오 트랙과, 구간에 넣을 오디오 트랙을 고릅니다")
+        .help("미리보기·구간의 오디오 트랙 선택")
         .popover(isPresented: $shown, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 if tracks.count > 1 {
@@ -361,6 +394,15 @@ struct AudioTrackButton: View {
 struct SourceSidebar: View {
     @Bindable var model: AppModel
     @State private var importing = false
+    /// 제거 확인을 받는 중인 영상 (구간이 있을 때)
+    @State private var removing: Source?
+    /// 끌어 놓을 자리 표시: (대상 영상, 뒤쪽인지)
+    @State private var dropMark: (Source.ID, Bool)?
+    @State private var rowHeights: [Source.ID: CGFloat] = [:]
+    /// 영상 교체: 파일 고르기를 띄울 영상
+    @State private var replacing: Source?
+    /// 영상 없음 칸을 눌렀을 때 묻기
+    @State private var askReplace: Source?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -387,17 +429,55 @@ struct SourceSidebar: View {
             LazyVStack(spacing: 12) {
                 ForEach(model.sources) { source in
                     SourceRow(source: source, current: source.url == model.url,
-                              clipCount: model.clips.filter { $0.url == source.url }.count)
+                              clipCount: model.clipCount(of: source.url))
                         .contentShape(Rectangle())
-                        .onTapGesture { model.openSource(source) }
+                        .onTapGesture { if source.missing { askReplace = source } else { model.openSource(source) } }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowHeights[source.id] = $0 }
+                        // 끌어서 순서 바꾸기 (타임라인 구간 끌기와 섞이지 않게 앞에 "source:" 를 붙인다)
+                        .draggable("source:" + source.id.uuidString) {
+                            Text(source.url.lastPathComponent).padding(6).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .onDrop(of: [.text], delegate: SourceDropDelegate(target: source.id, height: rowHeights[source.id] ?? 1, mark: $dropMark) { id, after in
+                            model.moveSource(id, beside: source.id, after: after)
+                        })
+                        .overlay(alignment: dropMark?.1 == true ? .bottom : .top) {
+                            // 놓을 자리: 위쪽 반이면 앞, 아래쪽 반이면 뒤 (칸 사이 가로 선)
+                            if dropMark?.0 == source.id {
+                                Capsule().fill(Color.accentColor).frame(height: 3)
+                                    .offset(y: dropMark?.1 == true ? 7.5 : -7.5)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .contextMenu {
-                            Button("목록에서 빼기") { model.removeSource(source) }
-                                .disabled(model.sourceInUse(source))
+                            Button("Finder에서 보기") { model.reveal(source.url) }
+                            Button("영상 교체…") { replacing = source }
+                            Divider()
+                            Button("목록에서 제거") {
+                                if model.sourceInUse(source) { removing = source } else { model.removeSource(source) }
+                            }
                         }
                 }
             }
             .padding(10)
         }
+        .fileImporter(isPresented: Binding(get: { replacing != nil }, set: { if !$0 { replacing = nil } }),
+                      allowedContentTypes: [.movie, .video, .audiovisualContent, .data]) { result in
+            if case .success(let url) = result, let source = replacing { model.replaceSource(source, with: url) }
+            replacing = nil
+        }
+        .alert("영상을 찾을 수 없습니다", isPresented: Binding(get: { askReplace != nil }, set: { if !$0 { askReplace = nil } }), presenting: askReplace) { source in
+            Button("영상 교체…") { replacing = source }
+            Button("취소", role: .cancel) { }
+        } message: { source in
+            Text("\(source.url.path)\n다른 파일로 교체하면 이 영상의 구간이 새 파일을 가리킵니다. 구간의 시작·끝은 그대로입니다.")
+        }
+        .alert("목록에서 제거할까요?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { source in
+            Button("제거", role: .destructive) { model.removeSource(source) }
+            Button("취소", role: .cancel) { }
+        } message: { source in
+            Text("이 영상의 구간 \(model.clipCount(of: source.url))개도 타임라인에서 제거됩니다.")
+        }
+
         .overlay {
             if model.sources.isEmpty {
                 Text("불러온 영상이 없습니다")
@@ -407,6 +487,32 @@ struct SourceSidebar: View {
                     .padding()
             }
         }
+    }
+}
+
+/// 영상 목록 끌어 놓기: 놓는 자리가 칸 위쪽 반이면 앞, 아래쪽 반이면 뒤
+private struct SourceDropDelegate: DropDelegate {
+    let target: Source.ID
+    let height: CGFloat
+    @Binding var mark: (Source.ID, Bool)?
+    let move: (Source.ID, Bool) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.text]) }
+    func dropEntered(info: DropInfo) { update(info) }
+    func dropUpdated(info: DropInfo) -> DropProposal? { update(info); return DropProposal(operation: .move) }
+    func dropExited(info: DropInfo) { if mark?.0 == target { mark = nil } }
+
+    private func update(_ info: DropInfo) { mark = (target, info.location.y > height / 2) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let after = info.location.y > height / 2
+        mark = nil
+        guard let provider = info.itemProviders(for: [.text]).first else { return false }
+        _ = provider.loadObject(ofClass: String.self) { text, _ in
+            guard let text, text.hasPrefix("source:"), let id = UUID(uuidString: String(text.dropFirst(7))) else { return }
+            DispatchQueue.main.async { move(id, after) }
+        }
+        return true
     }
 }
 
@@ -422,7 +528,14 @@ private struct SourceRow: View {
                 .aspectRatio(16.0 / 10.0, contentMode: .fit)
                 .frame(maxWidth: .infinity)
                 .overlay {
-                    if let image = source.thumbnail {
+                    if source.missing {
+                        // 프로젝트를 열었는데 파일이 없음
+                        VStack(spacing: 4) {
+                            Image(systemName: "film.stack").font(.title2)
+                            Text("영상 없음").font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.orange)
+                    } else if let image = source.thumbnail {
                         Image(decorative: image, scale: 2).resizable().aspectRatio(contentMode: .fill)
                     } else if source.thumbnailTried {
                         Image(systemName: "waveform").font(.title2).foregroundStyle(.secondary)
@@ -583,4 +696,13 @@ func dropFiles(_ providers: [NSItemProvider], into model: AppModel) -> Bool {
     }
     group.notify(queue: .main) { model.importFiles(urls.compactMap { $0 }) }
     return true
+}
+
+/// 창의 "저장 안 한 변경" 표시 (닫기 단추 가운데 점)
+struct WindowEdited: NSViewRepresentable {
+    let edited: Bool
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { view.window?.isDocumentEdited = edited }
+    }
 }

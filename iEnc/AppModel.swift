@@ -28,7 +28,7 @@ final class AppModel {
     var estimate: Int64?
     var estimating = false
     /// 원본 정보 (변환 명령 만들 때)
-    private(set) var metas: [URL: SourceMeta] = [:]
+    var metas: [URL: SourceMeta] = [:]
     var metasReady: Bool { sources.allSatisfy { metas[$0.url]?.height ?? 0 > 0 || metas[$0.url]?.hasAudio == true } }
     private var estimateToken = 0
     /// 타임라인에서 고른 구간. 고르면 그 원본과 범위를 연다
@@ -69,8 +69,8 @@ final class AppModel {
     private var stripKey = ""
     private var pendingRange: (Double, Double)?
     private var timer: Timer?
-    private var laneMakers: [Clip.ID: Thumbnailer] = [:]
-    private var laneKeys: [Clip.ID: String] = [:]
+    var laneMakers: [Clip.ID: Thumbnailer] = [:]
+    var laneKeys: [Clip.ID: String] = [:]
 
     init() {
         displayLayer.videoGravity = .resizeAspect
@@ -104,14 +104,32 @@ final class AppModel {
     }
 
     /// 사이드바에서 빼기 (타임라인에 이 영상 구간이 있으면 못 뺀다)
+    /// 목록에서 제거: 그 영상의 구간도 타임라인에서 함께 제거한다 (화면에서 먼저 확인을 받는다)
     func removeSource(_ source: Source) {
-        guard !clips.contains(where: { $0.url == source.url }) else { return }
+        delete(Set(clips.filter { $0.url == source.url }.map(\.id)))
         sources.removeAll { $0.id == source.id }
         sourceWaves[source.url] = nil
         if url == source.url { newSource() }
     }
 
     func sourceInUse(_ source: Source) -> Bool { clips.contains { $0.url == source.url } }
+    func clipCount(of url: URL) -> Int { clips.filter { $0.url == url }.count }
+
+    /// 영상 목록 끌어 놓기: id 영상을 target 앞(또는 뒤)으로. 목록 순서는 정리용 (변환 순서는 타임라인)
+    func moveSource(_ id: Source.ID, beside target: Source.ID, after: Bool) {
+        guard id != target, let from = sources.firstIndex(where: { $0.id == id }) else { return }
+        let source = sources.remove(at: from)
+        guard let to = sources.firstIndex(where: { $0.id == target }) else { sources.insert(source, at: from); return }
+        sources.insert(source, at: after ? to + 1 : to)
+    }
+
+    /// Finder 에서 보기. 파일이 없으면(옮겼거나 NAS 연결이 끊김) 안내 창을 띄운다 (revealFailed)
+    func reveal(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { revealFailed = url; return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+    /// Finder 에서 보기를 못 한 파일 (ContentView 가 안내 창으로 보인다)
+    var revealFailed: URL?
 
     /// 여러 영상을 한 번에 (파일 고르기·끌어 놓기): 모두 사이드바에 넣고 첫 영상을 연다.
     /// 나머지는 열지 않고 길이·썸네일·파형만 미리 만든다
@@ -126,7 +144,7 @@ final class AppModel {
         openNew(first)
     }
 
-    private func preload(_ url: URL) {
+    func preload(_ url: URL) {
         DispatchQueue.global(qos: .utility).async {
             var fmt: UnsafeMutablePointer<AVFormatContext>?
             var duration = 0.0
@@ -148,7 +166,7 @@ final class AppModel {
         loadMeta(url)
     }
 
-    private func loadMeta(_ url: URL) {
+    func loadMeta(_ url: URL) {
         guard metas[url] == nil else { return }
         metas[url] = SourceMeta()  // 자리 잡기 (두 번 읽지 않게)
         DispatchQueue.global(qos: .utility).async {
@@ -168,7 +186,7 @@ final class AppModel {
         let delay = encode.videoCodec != .copy && encode.rateMode == .quality ? 0.8 : 0
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
             guard token == estimateToken else { return }
-            SizeEstimate.estimate(clips: clips, settings: encode, metas: metas) { [self] bytes in
+            SizeEstimate.estimate(clips: encodeClips.filter { !isMissing($0.url) }, settings: encode, metas: metas) { [self] bytes in
                 guard token == estimateToken else { return }
                 estimate = bytes
                 estimating = false
@@ -183,7 +201,8 @@ final class AppModel {
     func startEncode(folder override: URL? = nil, template overrideTemplate: String? = nil) -> Bool {
         guard !clips.isEmpty, !isEncoding else { return false }
         // 원본 그대로가 안 되는 조합(담을 수 없는 코덱, 형식이 다른 구간 이어 붙이기)은 시작하지 않는다
-        guard CopyCheck.blocking(clips: clips, settings: encode, metas: metas) == nil else { return false }
+        guard projectBlocking == nil, !encodeClips.isEmpty,
+              CopyCheck.blocking(clips: encodeClips, settings: encode, metas: metas) == nil else { return false }
         if isPlaying { pause() }
         let defaults = UserDefaults.standard
         let location = SaveLocation(rawValue: defaults.string(forKey: "saveLocation") ?? "") ?? .source
@@ -202,7 +221,7 @@ final class AppModel {
             fixed = url
         }
         let template = overrideTemplate ?? defaults.string(forKey: FileNameTemplate.key) ?? FileNameTemplate.defaultValue
-        let outputs = EncodePlan.make(clips: clips, settings: encode, metas: metas,
+        let outputs = EncodePlan.make(clips: encodeClips, settings: encode, metas: metas,
                                       folder: { fixed ?? $0.deletingLastPathComponent() }, template: template)
         let job = EncodeJob(outputs: outputs, ffmpeg: EncodePlan.ffmpeg(for: encode))
         job.estimatedBytes = estimate
@@ -217,9 +236,10 @@ final class AppModel {
     func dismissJob() { if !isEncoding { job = nil } }
 
     /// 영상 길이를 알게 되면: 사이드바 썸네일 + 영상 전체 파형 (한 번만)
-    private func sourceOpened(_ url: URL, duration: Double, maker: Thumbnailer? = nil) {
+    func sourceOpened(_ url: URL, duration: Double, maker: Thumbnailer? = nil) {
         guard let i = sources.firstIndex(where: { $0.url == url }) else { return }
         sources[i].duration = duration
+        checkReplacedLength(url, duration: duration)
         if sources[i].thumbnail == nil, let thumbnailer = maker ?? (url == self.url ? thumbnailer : nil) {
             thumbnailer.image(at: min(duration * 0.1, 60), height: 240) { [weak self] image in
                 guard let self, let i = self.sources.firstIndex(where: { $0.url == url }) else { return }
@@ -256,11 +276,35 @@ final class AppModel {
         laneMakers = [:]
         laneKeys = [:]
         clipSubtitles = [:]
+        projectURL = nil
+        savedData = nil
+        sourceSizes = [:]
+        clampOverflow = false
+        pendingReplaceCheck = nil
     }
 
     var isEmptyProject: Bool { sources.isEmpty && clips.isEmpty }
-    /// 새 프로젝트 확인 창 띄우기 (메뉴에서)
-    var askReset = false
+
+    // MARK: 프로젝트 파일 (Project.swift)
+    /// 저장한 프로젝트 파일 (nil = 저장 전 새 프로젝트)
+    var projectURL: URL?
+    /// 마지막으로 저장(열기)한 내용 — 지금 내용과 다르면 저장 안 한 변경이 있다
+    var savedData: Data?
+    /// 프로젝트 안내 창 (열기 실패, 영상 없음, 교체한 영상이 짧음 등)
+    var projectError: String?
+    /// 교체한 영상: 길이를 알게 되면 넘치는 구간을 알린다
+    var pendingReplaceCheck: URL?
+    /// 프로젝트에 적혀 있던 파일 크기 (영상을 찾지 못했을 때 다시 저장해도 남게)
+    var sourceSizes: [URL: Int64] = [:]
+    /// 전환 효과 시트를 연 경계 (그 앞 구간)
+    var editingTransition: Clip.ID?
+    /// 영상 길이를 넘는 구간을 영상 안쪽만 변환하기로 함 (변환 단추 위 안내에서 고름)
+    var clampOverflow = false
+
+    /// 파일 › 새 프로젝트 (⌘N): 저장 안 한 변경이 있으면 먼저 묻는다
+    func newProject() {
+        confirmDiscard { [weak self] in self?.resetProject() }
+    }
 
     /// 빈 상태로 (지금 연 영상을 목록에서 뺄 때)
     func newSource() {
@@ -347,6 +391,8 @@ final class AppModel {
     /// 타임라인에서 고른 구간: 원본이 이미 열려 있으면 범위만, 아니면 열면서
     private func load(_ id: Clip.ID) {
         guard let clip = clips.first(where: { $0.id == id }) else { return }
+        // 영상이 없는 구간은 고르기만 하고 열지 않는다 (목록에서 영상 교체…)
+        guard !isMissing(clip.url) else { return }
         if clip.url == url && duration > 0 {
             if isPlaying { pause() }
             inPoint = clip.start
@@ -533,12 +579,11 @@ final class AppModel {
         isPlaying ? pause() : play()
     }
 
-    /// 구간 밖에 있으면 구간 시작부터. 구간 끝에 닿으면 멈춘다
+    /// 늘 흰 막대(지금 자리)부터 재생하고 구간 끝에서 멈추지 않는다 (사용자 2026-12-12: 재생기가 아니라
+    /// 자를 자리 앞뒤를 확인하는 용도). 영상 맨 끝에 있으면 처음부터. 영상 끝에 닿으면 엔진이 멈춘다
     func play() {
         guard let engine, openError == nil else { return }
-        let inside = position >= inPoint - frameDuration / 2 && position < outPoint - frameDuration
-        let from = inside ? position : inPoint
-        let stopAt = outPoint
+        let from = position >= duration - frameDuration ? 0 : position
         isPlaying = true
         engine.play(from: from) { [weak self] in
             self?.isPlaying = false
@@ -546,8 +591,7 @@ final class AppModel {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             guard let self, let engine = self.engine, self.isPlaying else { return }
-            self.position = max(0, engine.currentTime)
-            if self.position >= stopAt { self.pause() }
+            self.position = max(0, min(engine.currentTime, self.duration))
         }
     }
 

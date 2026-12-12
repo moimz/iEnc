@@ -449,7 +449,6 @@ enum EncodePlan {
             a += ["-noautorotate", "-ss", String(format: "%.3f", c.start), "-t", String(format: "%.3f", c.length), "-i", c.url.path]
         }
         var graph: [String] = []
-        var concatIn = ""
         for (i, c) in clips.enumerated() {
             let meta = metas[c.url] ?? SourceMeta()
             var v: [String] = []
@@ -476,21 +475,63 @@ enum EncodePlan {
             v.append("setsar=1")
             v.append(String(format: "fps=%.3f", fps))
             v.append("format=" + pixelFormat(e))
+            // 구간 경계 효과: 검게 전환(앞 구간 끝에서 어둡게, 뒤 구간 처음에서 밝게). 겹치는 효과(xfade)는 아래에서 잇는다
+            let len = c.length
+            let before = i > 0 ? clips[i - 1].transition : Transition()   // 이 구간 앞 경계
+            let after = i < clips.count - 1 ? c.transition : Transition()   // 이 구간 뒤 경계
+            v.insert("setpts=PTS-STARTPTS", at: 0)
+            if before.video == .black { v.append(String(format: "fade=t=in:st=0:d=%.3f", min(before.videoDuration, len / 2))) }
+            if after.video == .black { let d = min(after.videoDuration, len / 2); v.append(String(format: "fade=t=out:st=%.3f:d=%.3f", len - d, d)) }
             graph.append("[\(i):v:0]\(v.joined(separator: ","))[v\(i)]")
-            concatIn += "[v\(i)]"
             for j in 0..<trackCount {
-                var af = ["aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=\(channels)"]
+                var af = ["asetpts=PTS-STARTPTS", "aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=\(channels)"]
                 if c.gain != 0 { af.append(String(format: "volume=%.1fdB", c.gain)) }
+                // 소리 경계: 소리 디졸브(앞 끝에서 0까지, 뒤 처음에 0부터) · 아니면 25ms 짧게 줄였다 키워 "틱" 잡음을 없앤다
+                // (겹쳐 바꾸는 경계는 acrossfade 가 한다)
+                func edge(_ t: Transition) -> Double? {
+                    if t.overlap > 0 { return nil }
+                    if t.audio == .dip { return min(t.audioDuration, len / 2) }
+                    return e.smoothCuts ? 0.025 : nil
+                }
+                if i > 0, let d = edge(before) { af.append(String(format: "afade=t=in:st=0:d=%.3f", d)) }
+                if i < clips.count - 1, let d = edge(after) { af.append(String(format: "afade=t=out:st=%.3f:d=%.3f", max(0, len - d), d)) }
                 if j < trackLists[i].count {
                     graph.append("[\(i):a:\(trackLists[i][j])]\(af.joined(separator: ","))[a\(i)_\(j)]")
                 } else {
                     // 소리 없는(또는 트랙이 모자란) 구간은 그 길이만큼 무음
-                    graph.append("anullsrc=r=48000:cl=\(channels),atrim=duration=\(String(format: "%.3f", c.length))[a\(i)_\(j)]")
+                    graph.append("anullsrc=r=48000:cl=\(channels),atrim=duration=\(String(format: "%.3f", len))[a\(i)_\(j)]")
                 }
-                concatIn += "[a\(i)_\(j)]"
             }
         }
-        graph.append("\(concatIn)concat=n=\(clips.count):v=1:a=\(trackCount)[v]" + (0..<trackCount).map { "[a\($0)]" }.joined())
+        // 잇기: 겹치는 효과가 없으면 한 번에 concat, 있으면 경계마다 차례로 (겹치면 xfade + acrossfade, 아니면 둘만 concat)
+        if !clips.dropLast().contains(where: { $0.transition.overlap > 0 }) {
+            let inputs = clips.indices.map { i in "[v\(i)]" + (0..<trackCount).map { "[a\(i)_\($0)]" }.joined() }.joined()
+            graph.append("\(inputs)concat=n=\(clips.count):v=1:a=\(trackCount)[v]" + (0..<trackCount).map { "[a\($0)]" }.joined())
+        } else {
+            var vLabel = "[v0]"
+            var aLabels = (0..<trackCount).map { "[a0_\($0)]" }
+            var acc = clips[0].length
+            for k in 1..<clips.count {
+                let t = clips[k - 1].transition
+                let o = joinedOverlap(clips[k - 1], clips[k])
+                let last = k == clips.count - 1
+                let vOut = last ? "[v]" : "[vx\(k)]"
+                let aOut = (0..<trackCount).map { last ? "[a\($0)]" : "[ax\(k)_\($0)]" }
+                if o > 0 {
+                    graph.append(vLabel + "[v\(k)]" + String(format: "xfade=transition=%@:duration=%.3f:offset=%.3f", t.video.rawValue, o, max(0, acc - o)) + vOut)
+                    for j in 0..<trackCount {
+                        graph.append(aLabels[j] + "[a\(k)_\(j)]" + String(format: "acrossfade=d=%.3f:c1=tri:c2=tri", o) + aOut[j])
+                    }
+                    acc += clips[k].length - o
+                } else {
+                    let inputs = vLabel + aLabels.joined() + "[v\(k)]" + (0..<trackCount).map { "[a\(k)_\($0)]" }.joined()
+                    graph.append("\(inputs)concat=n=2:v=1:a=\(trackCount)\(vOut)" + aOut.joined())
+                    acc += clips[k].length
+                }
+                vLabel = vOut
+                aLabels = aOut
+            }
+        }
         var audioLabels = (0..<trackCount).map { "[a\($0)]" }
         if e.normalizeLoudness {
             for j in 0..<trackCount { graph.append("[a\(j)]loudnorm=I=-16:TP=-1.5:LRA=11[an\(j)]") }
@@ -515,7 +556,37 @@ enum EncodePlan {
         a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error", output.path]
         var notes: [String] = []
         if e.audioCodec == .copy { notes.append("한 파일로 합칠 땐 소리를 AAC 로 다시 압축합니다") }
-        return Output(url: output, args: a, duration: clips.reduce(0) { $0 + $1.length }, notes: notes)
+        return Output(url: output, args: a, duration: joinedLength(clips), notes: notes)
+    }
+
+    /// 경계에서 실제로 겹칠 길이: 효과 길이를 앞뒤 구간 길이의 90% 안으로
+    static func joinedOverlap(_ a: Clip, _ b: Clip) -> Double {
+        let o = a.transition.overlap
+        return o > 0 ? min(o, a.length * 0.9, b.length * 0.9) : 0
+    }
+
+    /// 한 파일로 합친 결과 길이 (겹치는 전환 효과만큼 짧다)
+    static func joinedLength(_ clips: [Clip]) -> Double {
+        var total = clips.reduce(0) { $0 + $1.length }
+        for k in clips.indices.dropFirst() { total -= joinedOverlap(clips[k - 1], clips[k]) }
+        return total
+    }
+
+    /// 전환 효과 미리보기: 경계 앞 구간의 끝 10초 + 뒤 구간의 처음 10초를 지금 설정 그대로, 작게(720p 하드웨어 HEVC) 한 파일로
+    static func transitionPreview(_ a: Clip, _ b: Clip, metas: [URL: SourceMeta], settings: EncodeSettings, output: URL) -> Output {
+        var x = a, y = b
+        x.start = max(a.start, a.end - 10)
+        y.end = min(b.end, b.start + 10)
+        var e = settings
+        if e.videoCodec == .copy || e.videoCodec.isSoftware { e.videoCodec = .hevc }
+        e.rateMode = .quality
+        e.quality = 55
+        e.resolution = .p720
+        e.tenBit = false
+        e.container = .mp4
+        e.grouping = .joined
+        e.audioCodec = .aac
+        return joined([x, y], metas: metas, settings: e, output: output)
     }
 
     /// 원본 그대로 한 파일로: concat 디먹서 (같은 형식 영상끼리만 됨, 구간 시작은 키프레임에 맞춰짐)
@@ -724,7 +795,8 @@ final class EncodeJob {
 enum SizeEstimate {
     /// 비트레이트 지정·원본 그대로는 계산, 품질 기준은 짧은 조각을 시험 인코딩해 어림 (몇 초)
     static func estimate(clips: [Clip], settings e: EncodeSettings, metas: [URL: SourceMeta], completion: @escaping (Int64?) -> Void) {
-        let total = clips.reduce(0) { $0 + $1.length }
+        // 한 파일로 다시 압축하면 겹치는 전환 효과만큼 짧다
+        let total = e.grouping == .joined && e.videoCodec != .copy ? EncodePlan.joinedLength(clips) : clips.reduce(0) { $0 + $1.length }
         guard total > 0 else { completion(nil); return }
         let audioBps: Double = switch e.audioCodec {
         case .none: 0

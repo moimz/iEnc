@@ -34,6 +34,14 @@ struct ClipTimeline: View {
                         HStack(alignment: .top, spacing: spacing) {
                             ForEach(Array(model.clips.enumerated()), id: \.element.id) { i, clip in
                                 ClipBlock(model: model, clip: clip, width: widths[i])
+                                    .overlay(alignment: .trailing) {
+                                        // 구간 경계 ⚙: 한 파일로 합칠 때만 (구간마다 파일 하나면 경계가 없다)
+                                        if model.encode.grouping == .joined && i < model.clips.count - 1 {
+                                            BoundaryButton(model: model, clip: clip)
+                                                .offset(x: 7 + spacing / 2)
+                                        }
+                                    }
+                                    .zIndex(Double(model.clips.count - i))
                             }
                         }
                     }
@@ -52,6 +60,9 @@ struct ClipTimeline: View {
                 )
             }
             .frame(height: Self.rulerHeight + 3 + Self.videoHeight + Self.audioHeight + 2 + 12 + 12)
+            .sheet(isPresented: Binding(get: { model.editingTransition != nil }, set: { if !$0 { model.editingTransition = nil } })) {
+                if let id = model.editingTransition { TransitionSheet(model: model, clipID: id) }
+            }
             // 빈 타임라인 안내는 타임라인 칸 전체의 가운데 (스크롤 칸 위에 두면 내용 높이 기준이라 위로 붙는다)
             .overlay {
                 if model.clips.isEmpty {
@@ -66,7 +77,9 @@ struct ClipTimeline: View {
     }
 
     private var header: some View {
-        let total = model.clips.reduce(0) { $0 + $1.length }
+        // 한 파일로 합칠 땐 겹치는 전환 효과만큼 짧다
+        let total = model.encode.grouping == .joined && model.encode.videoCodec != .copy
+            ? EncodePlan.joinedLength(model.clips) : model.clips.reduce(0) { $0 + $1.length }
         return HStack(spacing: 8) {
             Text("타임라인").font(.subheadline.weight(.semibold))
             if !model.clips.isEmpty {
@@ -95,6 +108,23 @@ struct ClipTimeline: View {
         .disabled(model.clips.isEmpty)
     }
 
+}
+
+/// 영상 길이를 넘는 부분: 붉은 빗금
+private struct Hatch: View {
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.red.opacity(0.25)))
+            var p = Path()
+            var x: CGFloat = -size.height
+            while x < size.width {
+                p.move(to: CGPoint(x: x, y: size.height))
+                p.addLine(to: CGPoint(x: x + size.height, y: 0))
+                x += 8
+            }
+            ctx.stroke(p, with: .color(.red.opacity(0.7)), lineWidth: 1.5)
+        }
+    }
 }
 
 /// 타임라인 위 시간 눈금자: 구간을 이어 붙인 결과(변환한 영상)의 시각. 확대 정도에 맞춰 눈금 간격을 고른다.
@@ -176,6 +206,37 @@ private struct ClipBlock: View {
         }
         .frame(width: width)
         .overlay {
+            // 영상 없음 (프로젝트를 열었는데 파일이 없음) · 영상보다 긴 부분 (빗금, 구간 값은 그대로)
+            if model.isMissing(clip.url) {
+                ZStack {
+                    Color.black.opacity(0.6)
+                    Label("영상 없음", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .allowsHitTesting(false)
+            } else if case let over = model.overflow(of: clip), over > 0.05, clip.length > 0 {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    Hatch()
+                        .frame(width: min(width, width * CGFloat(over / clip.length)))
+                        .overlay(alignment: .topTrailing) {
+                            Text("영상보다 \(FF.clock(over)) 김")
+                                .font(.system(size: 9, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 3)
+                                .background(.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 3))
+                                .foregroundStyle(.white)
+                                .padding(3)
+                        }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .allowsHitTesting(false)
+            }
+        }
+        .overlay {
             if selected {
                 RoundedRectangle(cornerRadius: 6).strokeBorder(Color.yellow, lineWidth: 3)
                     .padding(-2)
@@ -197,7 +258,7 @@ private struct ClipBlock: View {
             return true
         } isTargeted: { dropTarget = $0 }
         .contextMenu {
-            Button("음량 0 dB 로") { model.setGain(clip.id, 0) }
+            Button("음량 0 dB") { model.setGain(clip.id, 0) }
             Button("음량 +6 dB") { model.setGain(clip.id, clip.gain + 6) }
             Button("음량 −6 dB") { model.setGain(clip.id, clip.gain - 6) }
             let tracks = model.metas[clip.url]?.audioTracks ?? []
@@ -215,6 +276,8 @@ private struct ClipBlock: View {
                     }
                 }
             }
+            Divider()
+            Button("Finder에서 보기") { model.reveal(clip.url) }
             Divider()
             Button("삭제") { model.delete([clip.id]) }
         }
@@ -261,6 +324,8 @@ private struct ClipBlock: View {
         .onChange(of: count) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
         .onChange(of: clip.start) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
         .onChange(of: clip.end) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
+        // 영상 교체로 구간이 가리키는 파일이 바뀌면 그림도 새로
+        .onChange(of: clip.url) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
     }
 
     // MARK: 소리 줄

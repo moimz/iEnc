@@ -95,6 +95,8 @@ struct EncodeSettings: Equatable {
     var audioBitrate = 192
     var channels = Channels.stereo
     var normalizeLoudness = false
+    /// 한 파일로 합칠 때 구간 경계마다 소리를 아주 짧게(25ms) 줄였다 키워 "틱" 잡음을 없앤다
+    var smoothCuts = true
 
     // MARK: 출력
     enum Container: String, CaseIterable, Identifiable {
