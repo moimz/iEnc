@@ -2,62 +2,132 @@ import Foundation
 import os
 import QuartzCore
 
-/// 구간의 소리 파형: 소리만 풀어서(영상은 안 풂) 작은 묶음마다 최댓값(peak)과 평균 세기(RMS)를 모은다.
-/// 타임라인 소리 줄에 그린다. 소리가 영상 사이사이에 섞여 있어 결국 파일을 거의 다 읽는다
-/// (NAS 의 1.5GB MP4 ≈ 20초) → 푸는 동안 0.3초마다 중간 결과를 넘겨 왼쪽부터 차오르게 그린다.
-/// 구간마다 따로(동시에 둘까지) 만든다: 긴 구간 하나가 다른 구간을 막지 않게
-struct WavePeaks: Equatable {
+/// 영상 하나의 소리 파형. 영상 전체 길이에 맞춘 칸(초당 25)에서 읽은 범위만 채운다.
+/// 파형은 저절로 만들지 않는다: 타임라인 구간을 누르면 그 구간 중 아직 안 읽은 부분만 읽는다.
+/// 소리가 영상 사이사이에 섞여 있어 그 범위의 파일을 다 읽게 되므로(NAS 의 9GB 영상 전체 ≈ 수 분)
+/// 한 번에 하나만 읽고, 썸네일을 만들거나 변환하는 동안에는 쉬었다가 멈춘 자리부터 잇는다.
+/// 읽은 범위는 영상 목록이 기억해서(앱이 켜 있는 동안) 다른 구간 · 다른 프로젝트에서 그대로 쓴다
+struct SourceWave {
     var peak: [Float]
     var rms: [Float]
-    /// 다 만들었는지 (false 면 아직 푸는 중, 채워진 앞부분만 그림)
-    var done: Bool
-    /// 어디까지 채웠는지 (0~1)
-    var progress: Double
-    /// 파형이 덮는 길이 (초, 0 부터)
+    /// 영상 길이 (초)
     var duration: Double
+    /// 읽은 범위 (초, 겹치지 않게 정리)
+    var covered: [ClosedRange<Double>] = []
 
-    /// 영상 안 [start, end) 에 해당하는 묶음 범위와, 그 구간 중 채워진 비율
-    func range(_ start: Double, _ end: Double) -> (Range<Int>, Double) {
-        guard duration > 0, !peak.isEmpty else { return (0..<0, 0) }
-        let n = Double(peak.count)
-        let a = max(0, min(peak.count, Int(start / duration * n)))
-        let b = max(a, min(peak.count, Int((end / duration * n).rounded(.up))))
-        let filled = done ? 1 : max(0, min(1, (progress * duration - start) / max(0.001, end - start)))
-        return (a..<b, filled)
+    init(duration: Double) {
+        self.duration = duration
+        let n = Waveform.bucketCount(for: duration)
+        peak = [Float](repeating: 0, count: n)
+        rms = [Float](repeating: 0, count: n)
+    }
+
+    /// 초당 칸 수
+    var scale: Double { Double(peak.count) / max(0.001, duration) }
+
+    /// 영상 안 [start, end) 에 해당하는 칸 범위
+    func range(_ start: Double, _ end: Double) -> Range<Int> {
+        let a = max(0, min(peak.count, Int(start * scale)))
+        let b = max(a, min(peak.count, Int((end * scale).rounded(.up))))
+        return a..<b
+    }
+
+    func isCovered(_ t: Double) -> Bool { covered.contains { $0.contains(t) } }
+
+    /// [start, end] 중 읽은 비율
+    func coveredFraction(_ start: Double, _ end: Double) -> Double {
+        guard end > start else { return 1 }
+        let sum = covered.reduce(0.0) { $0 + max(0, min(end, $1.upperBound) - max(start, $1.lowerBound)) }
+        return min(1, sum / (end - start))
+    }
+
+    mutating func cover(_ start: Double, _ end: Double) {
+        guard end > start else { return }
+        covered = WaveRanges.union(covered + [start...end])
+    }
+
+    /// 다른 곳(정해진 칸 시작 first)에서 읽어 온 값을 넣는다. 경계 칸은 양쪽이 반씩 채우므로 큰 값을 둔다
+    mutating func merge(first: Int, peak p: [Float], rms r: [Float], upTo last: Int) {
+        let end = min(peak.count, first + p.count, last)
+        guard first < end else { return }
+        for k in first..<end {
+            let i = k - first
+            if p[i] > peak[k] { peak[k] = p[i] }
+            if r[i] > rms[k] { rms[k] = r[i] }
+        }
+    }
+}
+
+/// 초 범위 목록 계산 (합치기 · 빼기)
+enum WaveRanges {
+    static func union(_ list: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
+        var out: [ClosedRange<Double>] = []
+        for r in list.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let last = out.last, r.lowerBound <= last.upperBound + 0.05 {
+                out[out.count - 1] = last.lowerBound...max(last.upperBound, r.upperBound)
+            } else {
+                out.append(r)
+            }
+        }
+        return out
+    }
+
+    /// start...end 에서 list 를 뺀 나머지 (0.1초보다 짧은 조각은 버림)
+    static func subtract(_ list: [ClosedRange<Double>], from start: Double, _ end: Double) -> [ClosedRange<Double>] {
+        var rest: [ClosedRange<Double>] = []
+        var t = start
+        for r in union(list) where r.upperBound > t && r.lowerBound < end {
+            if r.lowerBound > t { rest.append(t...r.lowerBound) }
+            t = max(t, r.upperBound)
+        }
+        if t < end { rest.append(t...end) }
+        return rest.filter { $0.upperBound - $0.lowerBound >= 0.1 }
     }
 }
 
 enum Waveform {
-    private static let limit = DispatchSemaphore(value: 2)
-
-    /// 묶음 수: 초당 25개 (3시간 넘으면 줄임). 영상 전체를 한 번 만들어 두고 구간은 잘라 쓰므로 촘촘하게
+    /// 칸 수: 초당 25개 (3시간 넘으면 줄임)
     static func bucketCount(for length: Double) -> Int { min(270_000, max(200, Int(length * 25))) }
 
-    /// update 는 중간 결과와 마지막 결과(done = true)를 메인 스레드로 여러 번 받는다. false 를 돌려주면 그만 만든다
-    static func make(url: URL, start: Double, end: Double, update: @escaping (WavePeaks?) -> Bool) {
+    /// 읽은 조각: 영상 전체 칸 중 first 부터의 값과, 어디까지 읽었는지(초)
+    struct Piece {
+        var first: Int
+        var peak: [Float]
+        var rms: [Float]
+        var readUntil: Double
+        /// 끝까지 읽었는지 (false = 멈춤 · 실패)
+        var done: Bool
+        /// 마지막 결과인지 (false = 읽는 중 중간 결과)
+        var last = false
+    }
+
+    /// url 의 [start, end) 를 읽는다 (scale = 초당 칸 수). update 는 메인 스레드에서 0.5초마다 중간 결과를,
+    /// 마지막에 done 결과(멈췄으면 done = false)를 받는다. stop() 이 true 면 그 자리에서 멈춘다
+    static func read(url: URL, start: Double, end: Double, scale: Double,
+                     stop: @escaping @Sendable () -> Bool, update: @escaping (Piece) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            limit.wait()
-            defer { limit.signal() }
-            let keep = OSAllocatedUnfairLock(initialState: true)
-            let result = compute(url: url, start: start, end: end) { partial in
-                DispatchQueue.main.async { if !update(partial) { keep.withLock { $0 = false } } }
-                return keep.withLock { $0 }
+            let result = compute(url: url, start: start, end: end, scale: scale, stop: stop) { partial in
+                DispatchQueue.main.async { update(partial) }
             }
-            DispatchQueue.main.async { _ = update(result) }
+            var final = result
+            final.last = true
+            DispatchQueue.main.async { update(final) }
         }
     }
 
-    private static func compute(url: URL, start: Double, end: Double, partial: (WavePeaks) -> Bool) -> WavePeaks? {
-        let length = end - start
-        guard length > 0 else { return nil }
+    private static func compute(url: URL, start: Double, end: Double, scale: Double, stop: () -> Bool, partial: (Piece) -> Void) -> Piece {
+        let first = max(0, Int(start * scale))
+        let count = max(1, Int((end * scale).rounded(.up)) - first)
+        let failed = Piece(first: first, peak: [], rms: [], readUntil: start, done: false)
+        guard end > start else { return failed }
         var fmt: UnsafeMutablePointer<AVFormatContext>?
-        guard avformat_open_input(&fmt, url.path, nil, nil) == 0, let ctx = fmt else { return nil }
+        guard avformat_open_input(&fmt, url.path, nil, nil) == 0, let ctx = fmt else { return failed }
         defer { avformat_close_input(&fmt) }
         avformat_find_stream_info(ctx, nil)
         let index = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nil, 0)
         guard index >= 0, let st = ctx.pointee.streams[Int(index)], let par = st.pointee.codecpar,
               let codec = avcodec_find_decoder(par.pointee.codec_id) else {
-            return WavePeaks(peak: [], rms: [], done: true, progress: 1, duration: length)  // 소리 없음 = 빈 파형
+            return Piece(first: first, peak: [], rms: [], readUntil: end, done: true)  // 소리 없음 = 빈 파형
         }
         // 소리 스트림만 읽게 나머지는 버린다
         for i in 0..<Int(ctx.pointee.nb_streams) where i != Int(index) {
@@ -65,24 +135,23 @@ enum Waveform {
         }
         var dec = avcodec_alloc_context3(codec)
         defer { avcodec_free_context(&dec) }
-        guard let c = dec else { return nil }
+        guard let c = dec else { return failed }
         avcodec_parameters_to_context(c, par)
         c.pointee.pkt_timebase = st.pointee.time_base
-        guard avcodec_open2(c, codec, nil) == 0 else { return nil }
+        guard avcodec_open2(c, codec, nil) == 0 else { return failed }
 
         let offset = ctx.pointee.start_time != ienc_nopts() ? Double(ctx.pointee.start_time) / Double(AV_TIME_BASE) : 0
         let tb = av_q2d(st.pointee.time_base)
         // 시작 조금 앞으로 (실패하면 처음부터 읽으며 건너뜀: 색인 없는 FLV·RM)
         av_seek_frame(ctx, -1, Int64((start + offset - 0.5) * Double(AV_TIME_BASE)), AVSEEK_FLAG_BACKWARD)
 
-        let count = bucketCount(for: length)
         var peaks = [Float](repeating: 0, count: count)
         var squares = [Double](repeating: 0, count: count)
         var samples = [Int](repeating: 0, count: count)
-        func snapshot(done: Bool) -> WavePeaks {
+        func snapshot(done: Bool) -> Piece {
             let rms = (0..<count).map { samples[$0] > 0 ? Float((squares[$0] / Double(samples[$0])).squareRoot()) : 0 }
-            return WavePeaks(peak: peaks.map { min(1, $0) }, rms: rms.map { min(1, $0) }, done: done,
-                             progress: done ? 1 : max(0, min(1, (lastTime - start) / length)), duration: length)
+            return Piece(first: first, peak: peaks.map { min(1, $0) }, rms: rms.map { min(1, $0) },
+                         readUntil: done ? end : max(start, min(end, lastTime)), done: done)
         }
         var lastSent = CACurrentMediaTime()
         var pkt = av_packet_alloc()
@@ -123,12 +192,11 @@ enum Waveform {
                 return withUnsafeMutablePointer(to: &out) { swr_convert(swr, $0, Int32(capacity), input, f.pointee.nb_samples) }
             }
             guard got > 0 else { return }
-            let scale = Double(count) / length
             let step = 1.0 / Double(rate)
             for i in 0..<Int(got) {
                 let t = t0 + Double(i) * step
                 guard t >= start, t < end else { continue }
-                let b = min(count - 1, Int((t - start) * scale))
+                let b = min(count - 1, max(0, Int(t * scale) - first))
                 let x = mono[i]
                 let v = abs(x)
                 if v > peaks[b] { peaks[b] = v }
@@ -137,14 +205,18 @@ enum Waveform {
             }
         }
 
+        var packets = 0
         while !done, av_read_frame(ctx, pkt) >= 0 {
             defer { av_packet_unref(pkt) }
+            packets += 1
+            // 멈춤 (썸네일 · 변환이 먼저, 목록에서 뺌): 읽은 데까지 넘기고 끝. 이어 할 때 그 자리부터
+            if packets % 32 == 0, stop() { return snapshot(done: false) }
             guard pkt!.pointee.stream_index == index else { continue }
             guard avcodec_send_packet(c, pkt) >= 0 else { continue }
             while !done, avcodec_receive_frame(c, frame) == 0 { take(frame!) }
             if CACurrentMediaTime() - lastSent > 0.5 {
                 lastSent = CACurrentMediaTime()
-                if !partial(snapshot(done: false)) { return nil }
+                partial(snapshot(done: false))
             }
         }
         return snapshot(done: true)

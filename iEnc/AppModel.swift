@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Observation
+import os
 
 /// 창 하나의 상태: 자른 구간 목록(타임라인), 지금 연 영상과 고르는 구간, 미리보기 엔진, 정보·진단 값
 @Observable
@@ -40,8 +41,15 @@ final class AppModel {
     var laneImages: [Clip.ID: [CGImage?]] = [:]
     // MARK: 왼쪽 사이드바: 불러온 영상
     var sources: [Source] = []
-    /// 영상 전체 파형 (영상마다 한 번). 타임라인 구간은 이 중 제 범위를 잘라 그린다
-    var sourceWaves: [URL: WavePeaks] = [:]
+    /// 영상마다 읽어 둔 소리 파형 (구간을 누르면 그 범위만 읽는다). 타임라인 구간은 이 중 제 범위를 잘라 그린다
+    var sourceWaves: [URL: SourceWave] = [:]
+    /// 지금 읽는 파형 범위 (없으면 nil)
+    var waveReading: WaveTask?
+    /// 읽을 차례를 기다리는 범위들 (앞부터)
+    @ObservationIgnored var waveQueue: [WaveTask] = []
+    /// 읽는 쪽(다른 스레드)에 알리는 표시: 쉬어라 / 이 영상은 그만
+    @ObservationIgnored let waveResting = OSAllocatedUnfairLock(initialState: false)
+    @ObservationIgnored let waveDropped = OSAllocatedUnfairLock<URL?>(initialState: nil)
     /// 원본 정보 (변환 명령 만들 때)
     var metas: [URL: SourceMeta] = [:]
     var metasReady: Bool { sources.allSatisfy { metas[$0.url]?.height ?? 0 > 0 || metas[$0.url]?.hasAudio == true } }
@@ -86,6 +94,7 @@ final class AppModel {
         displayLayer.backgroundColor = NSColor.black.cgColor
         synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
         synchronizer.addRenderer(audioRenderer)
+        Thumbnailer.onBusyChange = { [weak self] in self?.waveUpdateRest() }
     }
 
     var selectedClip: Clip? { clips.first { $0.id == selectedClipID } }
@@ -127,7 +136,7 @@ final class AppModel {
             if let id = p.selectedClipID, ids.contains(id) { p.selectedClipID = nil }
         }
         sources.removeAll { $0.id == source.id }
-        sourceWaves[source.url] = nil
+        dropWave(source.url)
         if url == source.url { newSource() }
     }
 
@@ -259,13 +268,20 @@ final class AppModel {
         // 다른 프로젝트가 변환 중이면 줄을 서서 기다린다 (하드웨어 인코더가 하나라 겹치면 둘 다 느리다)
         let wait = otherEncoding
         if wait { job.state = .waiting }
-        job.onEnd = { [weak self] in DispatchQueue.main.async { self?.startNextWaiting() } }
+        job.onEnd = { [weak self] in DispatchQueue.main.async { self?.startNextWaiting(); self?.waveUpdateRest() } }
         self.job = job
         if !wait { job.start() }
+        // 변환하는 동안 파형 읽기는 쉰다 (NAS 를 같이 읽으면 둘 다 느리다)
+        waveUpdateRest()
         return true
     }
 
-    func cancelEncode() { job?.cancel() }
+    /// 취소는 사용자가 한 일이라 "취소됨" 을 남기지 않고 바로 설정 화면으로 돌아간다
+    func cancelEncode() {
+        guard let job else { return }
+        job.cancel()
+        if self.job === job { self.job = nil }
+    }
 
     /// 끝난 표시를 치우고 다시 설정 화면으로
     func dismissJob() { if !isEncoding { job = nil } }
@@ -282,13 +298,7 @@ final class AppModel {
                 self.sources[i].thumbnailTried = true
             }
         }
-        guard sourceWaves[url] == nil, duration > 0 else { return }
-        sourceWaves[url] = WavePeaks(peak: [], rms: [], done: false, progress: 0, duration: duration)
-        Waveform.make(url: url, start: 0, end: duration) { [weak self] peaks in
-            guard let self, self.sources.contains(where: { $0.url == url }) else { return false }
-            if let peaks { self.sourceWaves[url] = peaks }
-            return true
-        }
+        // 파형은 저절로 만들지 않는다 (타임라인 구간을 누르면 그 범위만 읽는다)
     }
 
     /// 새 영상을 연다 (타임라인 선택은 풂: 이제부터 자르는 건 새 구간)
@@ -410,6 +420,7 @@ final class AppModel {
 
     // MARK: - 구간 고르기
 
+    /// 손잡이 끌기·조금씩 밀기: 반대쪽을 넘지 못하게 막는다
     func setIn(_ t: Double) {
         inPoint = max(0, min(t, outPoint - frameDuration))
         seek(inPoint)
@@ -420,9 +431,16 @@ final class AppModel {
         seek(outPoint)
     }
 
-    /// 재생 위치를 시작·끝으로 (I·O 키)
-    func markIn() { setIn(position) }
-    func markOut() { setOut(position) }
+    /// 재생 위치를 시작·끝으로 (I·O 키). 시작을 지금 끝 뒤에 찍으면 끝을 영상 끝으로,
+    /// 끝을 지금 시작 앞에 찍으면 시작을 영상 처음으로 풀어 준다 (빈 구간이 되지 않게)
+    func markIn() {
+        if position >= outPoint - frameDuration { outPoint = duration }
+        setIn(position)
+    }
+    func markOut() {
+        if position <= inPoint + frameDuration { inPoint = 0 }
+        setOut(position)
+    }
 
     // MARK: - 자르기
 

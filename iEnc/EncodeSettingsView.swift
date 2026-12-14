@@ -37,6 +37,10 @@ struct EncodeSettingsView: View {
                     Picker(selection: s.preset) {
                         ForEach(EncodeSettings.Preset.allCases) { Text($0.rawValue).tag($0) }
                     } label: { InfoLabel("압축 효율", Info.preset) }
+                } else if e.videoCodec == .hevc {
+                    Picker(selection: s.hwPriority) {
+                        ForEach(EncodeSettings.HWPriority.allCases) { Text($0.rawValue).tag($0) }
+                    } label: { InfoLabel("압축 효율", Info.hwPriority) }
                 }
                 Group {
                     Picker(selection: s.rateMode) {
@@ -259,6 +263,8 @@ private struct JobStatus: View {
             case .failed(let message):
                 Label("변환 실패", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.callout.weight(.medium))
                 Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(4)
+                Button("닫기") { model.dismissJob() }
+                    .controlSize(.small)
             }
             ForEach(job.notes, id: \.self) { note in
                 Text("· " + note).font(.caption2).foregroundStyle(.secondary)
@@ -323,6 +329,15 @@ enum Info {
     · **원본 그대로**: 다시 압축하지 않아 아주 빠르고 화질 손실이 없습니다. 대신 구간 시작이 가까운 키프레임으로 조금 당겨질 수 있습니다.
 
     HEVC 는 H.264 보다 같은 화질에서 30~50% 작지만, 아주 오래된 기기는 재생하지 못할 수 있습니다.
+    """
+
+    static let hwPriority = """
+    **하드웨어 인코더가 속도와 화질 중 무엇을 앞세울지**입니다.
+
+    · 속도 우선: 1080p 기준 화질 우선보다 약 1.8배 빠름. 파일 크기는 거의 같고 화질 차이는 눈으로 알기 어려움 (PSNR 약 0.2dB)
+    · 화질 우선: 같은 설정에서 조금 더 깨끗하지만 느림
+
+    H.264 하드웨어 인코더는 둘이 같아서 이 항목이 없습니다.
     """
 
     static let preset = """

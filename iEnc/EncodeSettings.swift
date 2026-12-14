@@ -30,6 +30,12 @@ struct EncodeSettings: Equatable {
             }
         }
     }
+    /// 하드웨어 HEVC 인코더(VideoToolbox)가 속도와 화질 중 무엇을 앞세울지 (H.264 는 차이 없음)
+    enum HWPriority: String, CaseIterable, Identifiable {
+        case speed = "속도 우선"
+        case quality = "화질 우선"
+        var id: Self { self }
+    }
     enum RateMode: String, CaseIterable, Identifiable {
         case quality = "품질 기준"
         case bitrate = "비트레이트"
@@ -71,6 +77,7 @@ struct EncodeSettings: Equatable {
     /// 소프트웨어 인코더 화질 (CRF, 낮을수록 좋고 큼. x264 기본 23, x265 기본 28)
     var crf = 22.0
     var preset = Preset.medium
+    var hwPriority = HWPriority.speed
     /// 비트레이트 (Mbps)
     var bitrate = 6.0
     var resolution = Resolution.source

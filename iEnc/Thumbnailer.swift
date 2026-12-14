@@ -25,6 +25,22 @@ final class Thumbnailer: @unchecked Sendable {
 
     init(url: URL) { self.url = url }
 
+    // MARK: 썸네일을 만드는 중인지 (그동안 파형 읽기는 쉰다: 화면에 바로 보이는 썸네일이 먼저)
+    private static let busy = OSAllocatedUnfairLock(initialState: 0)
+    static var isBusy: Bool { busy.withLock { $0 } > 0 }
+    /// 만들기 시작 · 다 끝남이 바뀔 때 메인 스레드에서 부른다
+    nonisolated(unsafe) static var onBusyChange: (() -> Void)?
+
+    private static func begin() {
+        let first = busy.withLock { $0 += 1; return $0 == 1 }
+        if first { DispatchQueue.main.async { onBusyChange?() } }
+    }
+
+    private static func end() {
+        let idle = busy.withLock { $0 -= 1; return $0 == 0 }
+        if idle { DispatchQueue.main.async { onBusyChange?() } }
+    }
+
     deinit {
         avcodec_free_context(&vCtx)
         avformat_close_input(&fmt)
@@ -38,7 +54,9 @@ final class Thumbnailer: @unchecked Sendable {
     /// 여러 시각의 그림을 키프레임 기준으로 빨리 뽑는다. 다시 부르면 앞의 작업은 멈춘다
     func strip(times: [Double], height: Int, each: @escaping (Int, CGImage) -> Void) {
         let gen = generation.withLock { $0 += 1; return $0 }
+        Self.begin()
         queue.async { [self] in
+            defer { Self.end() }
             for (i, t) in times.enumerated() {
                 guard gen == generation.withLock({ $0 }) else { return }
                 if let image = grab(t, height: height, exact: false) {
@@ -50,7 +68,9 @@ final class Thumbnailer: @unchecked Sendable {
 
     /// 그 시각의 정확한 프레임 그림 (구간 썸네일)
     func image(at time: Double, height: Int, completion: @escaping (CGImage?) -> Void) {
+        Self.begin()
         queue.async { [self] in
+            defer { Self.end() }
             let image = grab(time, height: height, exact: true)
             DispatchQueue.main.async { completion(image) }
         }

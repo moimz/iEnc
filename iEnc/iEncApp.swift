@@ -82,13 +82,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model = Self.model, model.projects.contains(where: { model.isDirty($0) }) else { return .terminateNow }
-        // 고른 단추대로 답한다: 저장(성공)·저장 안 함 → 끝냄, 취소·저장 실패 → 안 끝냄
-        // (예전엔 창을 띄우자마자 "아직 바뀐 게 있으니 취소"로 먼저 답해 버려, 저장 안 함을 눌러도 안 꺼졌다 — 2026-12-12 사용자)
-        // 저장 안 한 프로젝트마다 차례로 묻는다
+        guard let model = Self.model else { return .terminateNow }
+        let encoding = model.projects.contains { p in
+            if case .running = p.job?.state { return true }
+            if case .waiting = p.job?.state { return true }
+            return false
+        }
+        // 변환 중이면 먼저 묻는다: 끝내면 ffmpeg 를 끝내고 만들던 파일은 지운다 (예전엔 묻지도 않고 나가 ffmpeg 가 혼자 남았다)
+        if encoding {
+            let alert = NSAlert()
+            alert.messageText = "변환 중입니다. 변환을 취소하고 끝낼까요?"
+            alert.informativeText = "만들던 영상 파일은 지웁니다."
+            alert.addButton(withTitle: "변환 취소하고 끝내기")
+            alert.addButton(withTitle: "취소")
+            let handle: (NSApplication.ModalResponse) -> Void = { r in
+                guard r == .alertFirstButtonReturn else { NSApp.reply(toApplicationShouldTerminate: false); return }
+                for p in model.projects { p.job?.cancel() }
+                // 이 안내가 다 내려간 다음에 저장 확인을 띄운다 (내려가는 중엔 다음 안내가 안 뜬다)
+                DispatchQueue.main.async { Self.askDirty(model) }
+            }
+            if let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.attachedSheet == nil }) {
+                alert.beginSheetModal(for: window, completionHandler: handle)
+            } else {
+                handle(alert.runModal())
+            }
+            return .terminateLater
+        }
+        guard model.projects.contains(where: { model.isDirty($0) }) else { return .terminateNow }
+        askDirty(model)
+        return .terminateLater
+    }
+
+    /// 고른 단추대로 답한다: 저장(성공)·저장 안 함 → 끝냄, 취소·저장 실패 → 안 끝냄
+    /// (예전엔 창을 띄우자마자 "아직 바뀐 게 있으니 취소"로 먼저 답해 버려, 저장 안 함을 눌러도 안 꺼졌다 — 2026-12-12 사용자)
+    /// 저장 안 한 프로젝트마다 차례로 묻는다
+    private static func askDirty(_ model: AppModel) {
+        guard model.projects.contains(where: { model.isDirty($0) }) else {
+            NSApp.reply(toApplicationShouldTerminate: true)
+            return
+        }
         model.confirmDiscardAll(then: { NSApp.reply(toApplicationShouldTerminate: true) },
                                 cancelled: { NSApp.reply(toApplicationShouldTerminate: false) })
-        return .terminateLater
+    }
+
+    private func askDirty(_ model: AppModel) { Self.askDirty(model) }
+
+    /// 나가기 직전: 띄운 ffmpeg 가 모두 끝났는지 확인 (남은 건 끝내고, 1초 안에 안 끝나면 강제로)
+    func applicationWillTerminate(_ notification: Notification) {
+        ChildProcesses.terminateAll(wait: 1)
+    }
+
+    /// 켤 때: 지난번에 앱이 강제로 꺼지거나 죽어서 혼자 남은 ffmpeg 를 끝낸다
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        ChildProcesses.cleanUpLeftovers()
+        DockProgress.shared.start()
     }
 }
 

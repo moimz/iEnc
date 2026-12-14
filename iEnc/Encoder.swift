@@ -313,6 +313,21 @@ enum EncodePlan {
         var notes: [String] = []
         /// 끝나면 지울 임시 파일 (구간 목록 등)
         var temp: [URL] = []
+        /// 만드는 동안의 이름 (이름.mp4.part). 다 만들면 url 로 바꾼다
+        var part: URL { EncodePlan.partURL(url) }
+    }
+
+    static func partURL(_ url: URL) -> URL { url.appendingPathExtension("part") }
+
+    /// ffmpeg 출력 인자: .part 로 쓰게 하고, 확장자로 형식을 못 알아보니 형식을 직접 준다
+    static func partArgs(_ url: URL) -> [String] {
+        let format: String? = switch url.pathExtension.lowercased() {
+        case "mp4", "m4v": "mp4"
+        case "mov": "mov"
+        case "mkv": "matroska"
+        default: nil
+        }
+        return (format.map { ["-f", $0] } ?? []) + [partURL(url).path]
     }
 
     /// 화질·크기에 관계된 영상 인코더 인자 (변환과 크기 어림에 같이 쓴다)
@@ -323,6 +338,8 @@ enum EncodePlan {
         case .hevc:
             a = ["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1"]
             if e.tenBit { a += ["-profile:v", "main10"] }
+            // 기본(화질 우선)은 느리다. 속도 우선이면 1080p 에서 약 1.8배 빠르고 화질 차이는 PSNR 0.2dB 정도
+            if e.hwPriority == .speed { a += ["-prio_speed", "1"] }
         case .h264:
             a = ["-c:v", "h264_videotoolbox", "-profile:v", "high"]
         case .x264, .x265:
@@ -431,7 +448,9 @@ enum EncodePlan {
         while true {
             let candidate = n == 1 ? base : "\(base) (\(n))"
             let url = folder.appendingPathComponent(candidate).appendingPathExtension(ext)
-            if !taken.contains(url.path) && !FileManager.default.fileExists(atPath: url.path) {
+            // 다른 프로젝트가 만드는 중인 같은 이름(.part)도 피한다
+            if !taken.contains(url.path) && !FileManager.default.fileExists(atPath: url.path)
+                && !FileManager.default.fileExists(atPath: partURL(url).path) {
                 taken.insert(url.path)
                 return url
             }
@@ -487,7 +506,7 @@ enum EncodePlan {
         }
         a += tracks.isEmpty ? ["-an"] : audioCodecArgs(e) + dispositionArgs(count: tracks.count)
         a += containerArgs(e)
-        a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error", output.path]
+        a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error"] + partArgs(output)
         return Output(url: output, args: a, duration: clip.length, notes: notes, temp: chapter.map { [$0.file] } ?? [])
     }
 
@@ -622,7 +641,7 @@ enum EncodePlan {
             a += dispositionArgs(count: trackCount)
         }
         a += containerArgs(e)
-        a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error", output.path]
+        a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error"] + partArgs(output)
         var notes: [String] = []
         if e.audioCodec == .copy { notes.append("한 파일로 합칠 땐 소리를 AAC 로 다시 압축합니다") }
         return Output(url: output, args: a, duration: joinedLength(clips), notes: notes, temp: chapter.map { [$0.file] } ?? [])
@@ -679,7 +698,7 @@ enum EncodePlan {
         a += ["-c:v", "copy"]
         a += tracks.isEmpty ? ["-an"] : (e.audioCodec == .copy ? ["-c:a", "copy"] : audioCodecArgs(e)) + dispositionArgs(count: tracks.count)
         a += containerArgs(e)
-        a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error", output.path]
+        a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error"] + partArgs(output)
         var notes = ["원본 그대로 합치기는 같은 코덱·해상도 영상끼리만 됩니다"]
         if Set(clips.map { $0.audioTracks }).count > 1 { notes.append("원본 그대로 합치기는 소리 트랙을 첫 구간의 선택대로 넣습니다") }
         if clips.contains(where: { $0.gain != 0 }) && e.audioCodec == .copy { notes.append("소리 '원본 그대로' 라 구간 음량은 적용하지 않았습니다") }
@@ -754,7 +773,15 @@ final class EncodeJob {
         guard state == .running else { return }
         if paused { paused = false }  // 멈춘 프로세스는 신호를 못 받으니 먼저 깨운다
         state = .cancelled
+        ChildProcesses.log.notice("변환 취소: ffmpeg \(self.process?.processIdentifier ?? -1) 돌고 있음 \(self.process?.isRunning ?? false)")
         process?.terminate()
+        // ffmpeg 는 첫 SIGTERM 에 인코더에 남은 프레임을 마저 내보내고 끝난다 → x265 는 수십 초 더 돈다.
+        // 취소한 파일은 지우니 기다릴 까닭이 없다: 1초 안에 안 끝나면 강제로
+        if let p = process {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            }
+        }
         stop()
     }
 
@@ -811,12 +838,15 @@ final class EncodeJob {
             }
         }
         p.terminationHandler = { [weak self] proc in
+            ChildProcesses.remove(proc)
             let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             pipe.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async { self?.finished(proc.terminationStatus, error: err, output: out) }
         }
         do {
             try p.run()
+            // 앱이 끝날 때 남기지 않게 적어 둔다 (끝까지 못 만들면 결과 파일도 지움)
+            ChildProcesses.add(p, output: out.part)
             process = p
             applyPriority()
             if paused { kill(p.processIdentifier, SIGSTOP) }
@@ -851,16 +881,31 @@ final class EncodeJob {
     private func finished(_ status: Int32, error: String, output: EncodePlan.Output) {
         guard state == .running else {
             // 취소: 만들던 파일 지움
-            try? FileManager.default.removeItem(at: output.url)
+            try? FileManager.default.removeItem(at: output.part)
             return
         }
         guard status == 0 else {
-            try? FileManager.default.removeItem(at: output.url)
+            try? FileManager.default.removeItem(at: output.part)
             let last = error.split(separator: "\n").suffix(3).joined(separator: "\n")
             fail("\(output.url.lastPathComponent): \(last.isEmpty ? "ffmpeg 오류 \(status)" : last)")
             return
         }
-        let size = (try? FileManager.default.attributesOfItem(atPath: output.url.path)[.size] as? Int64) ?? 0
+        // 다 만들었으니 .part 를 뗀다. 그 사이 같은 이름 파일이 생겼으면 " (2)" 처럼 비켜 간다
+        let fm = FileManager.default
+        var final = output.url
+        if fm.fileExists(atPath: final.path) {
+            var taken = Set<String>()
+            final = EncodePlan.outputURL(folder: output.url.deletingLastPathComponent(),
+                                         name: output.url.deletingPathExtension().lastPathComponent,
+                                         ext: output.url.pathExtension, taken: &taken)
+        }
+        do {
+            try fm.moveItem(at: output.part, to: final)
+        } catch {
+            fail("\(output.url.lastPathComponent): 만든 파일의 이름을 바꾸지 못함 (\(error.localizedDescription))")
+            return
+        }
+        let size = (try? fm.attributesOfItem(atPath: final.path)[.size] as? Int64) ?? 0
         doneBytes += size ?? 0
         bytes = doneBytes
         doneDuration += output.duration
@@ -938,7 +983,9 @@ enum SizeEstimate {
                 p.standardOutput = FileHandle.nullDevice
                 p.standardError = FileHandle.nullDevice
                 guard (try? p.run()) != nil else { continue }
+                ChildProcesses.add(p, output: tmp)
                 p.waitUntilExit()
+                ChildProcesses.remove(p)
                 if p.terminationStatus == 0, let size = (try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size]) as? Int64 {
                     bits += Double(size) * 8
                     seconds += len

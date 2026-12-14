@@ -140,6 +140,7 @@ struct ContentView: View {
                     }
                     if let i = args.firstIndex(of: "-select"), i + 1 < args.count, let n = Int(args[i + 1]), model.clips.indices.contains(n) {
                         model.selectedClipID = model.clips[n].id
+                        model.requestWave(for: model.clips[n])
                     }
                     // -joined: 한 파일로 · -trans <영상효과>:<길이> (모든 경계) · -transsheet <경계 번호> · -saveto <.ienc 경로>
                     if args.contains("-joined") { model.encode.grouping = .joined }
@@ -154,6 +155,11 @@ struct ContentView: View {
                     }
                     if let i = args.firstIndex(of: "-transsheet"), i + 1 < args.count, let n = Int(args[i + 1]), model.clips.indices.contains(n) {
                         model.editingTransition = model.clips[n].id
+                    }
+                    // -twoprojects: 새 프로젝트를 하나 더 만들어 같은 구간을 넣는다 (여러 프로젝트 끌 때 확인 시험)
+                    if args.contains("-twoprojects"), let first = model.clips.first {
+                        model.newProject()
+                        model.clips.append(Clip(url: first.url, start: first.start, end: first.end))
                     }
                     if let i = args.firstIndex(of: "-saveto"), i + 1 < args.count {
                         model.write(to: URL(fileURLWithPath: args[i + 1]))

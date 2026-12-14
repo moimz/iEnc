@@ -1,4 +1,5 @@
 import AppKit
+import os
 import UniformTypeIdentifiers
 
 /// 프로젝트 파일 (.ienc): 영상 경로 · 구간 · 인코딩 설정 · 전환 효과를 글자(JSON)로 저장한다. 영상 자체·파형·썸네일은 넣지 않는다.
@@ -54,7 +55,7 @@ extension EncodeSettings {
     var projectValues: [String: String] {
         [
             "videoCodec": "\(videoCodec)", "rateMode": "\(rateMode)", "quality": "\(quality)", "crf": "\(crf)",
-            "preset": "\(preset)", "bitrate": "\(bitrate)", "resolution": "\(resolution)", "fit": "\(fit)",
+            "preset": "\(preset)", "hwPriority": "\(hwPriority)", "bitrate": "\(bitrate)", "resolution": "\(resolution)", "fit": "\(fit)",
             "frameRate": "\(frameRate)", "tenBit": "\(tenBit)", "deinterlace": "\(deinterlace)",
             "audioCodec": "\(audioCodec)", "audioBitrate": "\(audioBitrate)", "channels": "\(channels)",
             "normalizeLoudness": "\(normalizeLoudness)", "smoothCuts": "\(smoothCuts)",
@@ -70,7 +71,7 @@ extension EncodeSettings {
         func number(_ key: String, _ value: inout Double) { if let s = d[key], let v = Double(s) { value = v } }
         func flag(_ key: String, _ value: inout Bool) { if let s = d[key], let v = Bool(s) { value = v } }
         pick("videoCodec", &videoCodec); pick("rateMode", &rateMode); number("quality", &quality); number("crf", &crf)
-        pick("preset", &preset); number("bitrate", &bitrate); pick("resolution", &resolution); pick("fit", &fit)
+        pick("preset", &preset); pick("hwPriority", &hwPriority); number("bitrate", &bitrate); pick("resolution", &resolution); pick("fit", &fit)
         pick("frameRate", &frameRate); flag("tenBit", &tenBit); pick("deinterlace", &deinterlace)
         pick("audioCodec", &audioCodec)
         if let s = d["audioBitrate"], let v = Int(s) { audioBitrate = v }
@@ -129,8 +130,10 @@ extension AppModel {
 
     /// 파일 › 저장 (⌘S) / 다른 이름으로 저장 (⇧⌘S). 끝나면 done(true)
     func saveProject(as saveAs: Bool = false, done: ((Bool) -> Void)? = nil) {
+        // done?(write(...)) 로 쓰면 done 이 없을 때(메뉴 저장) write 자체가 실행되지 않는다 → 먼저 쓰고 알린다
         if let url = projectURL, !saveAs {
-            done?(write(to: url))
+            let ok = write(to: url)
+            done?(ok)
             return
         }
         let panel = NSSavePanel()
@@ -140,11 +143,33 @@ extension AppModel {
         if let dir = projectURL?.deletingLastPathComponent() ?? sources.first?.url.deletingLastPathComponent() {
             panel.directoryURL = dir
         }
-        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] r in
-            guard let self, r == .OK, let url = panel.url else { done?(false); return }
-            done?(self.write(to: url))
+        // 창에 붙는 시트(beginSheetModal)로 띄우면 [저장] 을 눌러도 끝 처리가 불리지 않는 일이 있어서(macOS 27, 취소만 불림)
+        // 프로젝트 열기처럼 앱 전체 창(runModal)으로 띄운다
+        Self.log.notice("저장 창 열기")
+        let response = panel.runModal()
+        guard response == .OK, let url = panel.url else {
+            Self.log.notice("저장 창 닫힘: 저장 안 함 (\(response.rawValue))")
+            done?(false)
+            return
         }
-        if let window = NSApp.keyWindow { panel.beginSheetModal(for: window, completionHandler: finish) } else { finish(panel.runModal()) }
+        Self.log.notice("저장 위치 \(url.path, privacy: .public)")
+        let ok = write(to: url)
+        done?(ok)
+    }
+
+    static let log = Logger(subsystem: "com.moimz.iEnc", category: "project")
+
+    /// 저장 실패는 AppKit 안내로 바로 띄운다 (SwiftUI 안내는 저장 창이 내려가는 중이면 안 뜰 수 있다)
+    private func showSaveError(_ message: String, detail: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = message
+        alert.informativeText = detail
+        if let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.attachedSheet == nil }) {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
     }
 
     /// (시험용 -saveto 도 이걸 쓴다)
@@ -154,9 +179,16 @@ extension AppModel {
         do {
             try data.write(to: url, options: .atomic)
         } catch {
-            projectError = "프로젝트를 저장하지 못했습니다.\n\(error.localizedDescription)"
+            Self.log.error("프로젝트 저장 실패 \(url.path, privacy: .public): \(String(describing: error), privacy: .public)")
+            showSaveError("프로젝트를 저장하지 못했습니다.", detail: "\(url.path)\n\(error.localizedDescription)")
             return false
         }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            Self.log.error("프로젝트 저장 뒤 파일 없음 \(url.path, privacy: .public)")
+            showSaveError("프로젝트 파일이 만들어지지 않았습니다.", detail: url.path)
+            return false
+        }
+        Self.log.notice("프로젝트 저장 \(url.path, privacy: .public) \(data.count)바이트")
         projectURL = url
         savedData = data
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
@@ -337,7 +369,8 @@ extension AppModel {
         func step(_ i: Int) {
             guard i < dirty.count else { done(); return }
             switchProject(dirty[i])
-            confirmDiscard(then: { step(i + 1) }, cancelled: cancelled)
+            // 다음 질문은 이 안내가 다 내려간 다음에 (완료 처리 안에서 바로 띄우면 안 떠서 창만 막힌 채 멈췄다 — 2026-12-14 사용자)
+            confirmDiscard(then: { DispatchQueue.main.async { step(i + 1) } }, cancelled: cancelled)
         }
         step(0)
     }
@@ -422,7 +455,7 @@ extension AppModel {
             laneMakers[clips[k].id] = nil
             laneKeys[clips[k].id] = nil
         }
-        sourceWaves[old] = nil
+        dropWave(old)
         metas[old] = nil
         pendingReplaceCheck = newURL
         loadMeta(newURL)

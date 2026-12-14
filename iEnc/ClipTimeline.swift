@@ -250,7 +250,11 @@ private struct ClipBlock: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { model.selectedClipID = clip.id }
+        .onTapGesture {
+            model.selectedClipID = clip.id
+            // 누른 구간의 소리 파형을 읽는다 (안 읽은 부분만, 이미 고른 구간을 다시 눌러도)
+            model.requestWave(for: clip)
+        }
         // 놓은 자리가 구간 왼쪽 반이면 이 구간 앞, 오른쪽 반이면 뒤로
         .dropDestination(for: String.self) { items, location in
             guard let id = items.first.flatMap(UUID.init(uuidString:)) else { return false }
@@ -322,10 +326,15 @@ private struct ClipBlock: View {
         }
         .onAppear { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
         .onChange(of: count) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
-        .onChange(of: clip.start) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
-        .onChange(of: clip.end) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
+        .onChange(of: clip.start) { model.requestLane(clip.id, count: count, height: Int(h * 2)); waveIfSelected() }
+        .onChange(of: clip.end) { model.requestLane(clip.id, count: count, height: Int(h * 2)); waveIfSelected() }
         // 영상 교체로 구간이 가리키는 파일이 바뀌면 그림도 새로
         .onChange(of: clip.url) { model.requestLane(clip.id, count: count, height: Int(h * 2)) }
+    }
+
+    /// 고른 구간의 범위가 바뀌면 늘어난 부분의 파형도 읽는다
+    private func waveIfSelected() {
+        if model.selectedClipID == clip.id { model.requestWave(for: clip) }
     }
 
     // MARK: 소리 줄
@@ -338,9 +347,11 @@ private struct ClipBlock: View {
 
     private var audioLane: some View {
         let h = ClipTimeline.audioHeight
-        // 영상 전체 파형에서 이 구간 몫만 (같은 영상의 구간을 여러 번 넣어도 다시 풀지 않는다)
+        // 영상마다 읽어 둔 파형에서 이 구간 몫만 (같은 범위는 다른 구간 · 다른 프로젝트에서 다시 읽지 않는다)
         let wave = model.sourceWaves[clip.url]
-        let (span, clipFilled) = wave?.range(clip.start, clip.end) ?? (0..<0, 0)
+        let span = wave?.range(clip.start, clip.end) ?? 0..<0
+        let clipFilled = wave?.coveredFraction(clip.start, clip.end) ?? 0
+        let reading = model.waveReading.map { $0.url == clip.url && $0.end > clip.start && $0.start < clip.end } ?? false
         let gain = dragGain ?? clip.gain
         return Canvas { ctx, size in
             ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(red: 0.10, green: 0.17, blue: 0.24)))
@@ -349,14 +360,16 @@ private struct ClipBlock: View {
                 let n = span.count
                 let base = span.lowerBound
                 let cols = max(1, Int(size.width))
-                let filled = Int(Double(cols) * clipFilled)
+                let len = max(0.001, clip.end - clip.start)
                 // 진폭의 제곱근 눈금: dB 눈금은 방송 소리가 늘 꽉 차 보이고, 그냥 진폭은 대사가 너무 작게 보인다
                 let amp = pow(10, gain / 20)
                 func bar(_ v: Float) -> CGFloat {
                     CGFloat(min(1, (Double(v) * amp).squareRoot())) * size.height
                 }
                 var peakPath = Path(), rmsPath = Path()
-                for c in 0..<filled {
+                for c in 0..<cols {
+                    // 읽은 범위만 그린다 (안 읽은 곳은 빈칸)
+                    guard wave.isCovered(clip.start + (Double(c) + 0.5) / Double(cols) * len) else { continue }
                     let a = base + c * n / cols
                     let b = base + min(n, max(c * n / cols + 1, (c + 1) * n / cols))
                     var p: Float = 0, r: Float = 0
@@ -378,8 +391,8 @@ private struct ClipBlock: View {
         }
         .frame(width: width, height: h)
         .overlay {
-            // 아직 거의 못 채웠으면 돌아가는 표시 (NAS 의 긴 구간은 수십 초 걸린다)
-            if wave?.done != true && clipFilled < 0.03 { ProgressView().controlSize(.mini) }
+            // 이 구간을 읽기 시작했는데 아직 거의 못 채웠으면 돌아가는 표시 (NAS 의 긴 구간은 수십 초 걸린다)
+            if reading && clipFilled < 0.03 { ProgressView().controlSize(.mini) }
         }
         .overlay {
             // 소리를 빼고 자른 구간은 흐리게 (변환하면 소리가 없다)
