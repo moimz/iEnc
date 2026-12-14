@@ -9,32 +9,42 @@ final class AppModel {
     let audioRenderer = AVSampleBufferAudioRenderer()
     let synchronizer = AVSampleBufferRenderSynchronizer()
 
-    // MARK: 타임라인: 자른 구간
-    var clips: [Clip] = []
+    // MARK: 열린 프로젝트들 (제목 막대 프로젝트 단추로 바꾼다). 영상 목록 · 파형 · 미리보기는 모두가 같이 쓴다
+    var projects: [ProjectState] = [ProjectState()]
+    var currentProjectID: ProjectState.ID?
+    var current: ProjectState { projects.first { $0.id == currentProjectID } ?? projects[0] }
+
+    // 아래는 지금 프로젝트의 값 (화면 코드가 그대로 쓰게 넘겨 준다)
+    var clips: [Clip] { get { current.clips } set { current.clips = newValue } }
+    var encode: EncodeSettings { get { current.encode } set { current.encode = newValue } }
+    var subtitle: SubtitleDraft { get { current.subtitle } set { current.subtitle = newValue } }
+    var clipSubtitles: [Clip.ID: ClipSubtitle] { get { current.clipSubtitles } set { current.clipSubtitles = newValue } }
+    var job: EncodeJob? { get { current.job } set { current.job = newValue } }
+    var estimate: Int64? { get { current.estimate } set { current.estimate = newValue } }
+    var estimating: Bool { get { current.estimating } set { current.estimating = newValue } }
+    var projectURL: URL? { get { current.projectURL } set { current.projectURL = newValue } }
+    var savedData: Data? { get { current.savedData } set { current.savedData = newValue } }
+    var clampOverflow: Bool { get { current.clampOverflow } set { current.clampOverflow = newValue } }
+    var cutTracks: [Int]? { get { current.cutTracks } set { current.cutTracks = newValue } }
+    /// 타임라인에서 고른 구간. 고르면 그 원본과 범위를 연다
+    var selectedClipID: Clip.ID? {
+        get { current.selectedClipID }
+        set {
+            let old = current.selectedClipID
+            current.selectedClipID = newValue
+            if let id = newValue, id != old { load(id) }
+        }
+    }
+
     /// 타임라인 영상 줄 그림 (구간마다)
     var laneImages: [Clip.ID: [CGImage?]] = [:]
     // MARK: 왼쪽 사이드바: 불러온 영상
     var sources: [Source] = []
     /// 영상 전체 파형 (영상마다 한 번). 타임라인 구간은 이 중 제 범위를 잘라 그린다
     var sourceWaves: [URL: WavePeaks] = [:]
-    /// 인코딩 설정 (오른쪽 사이드바)
-    var encode = EncodeSettings()
-    /// 자막 설정 (2.0 맛보기: 화면만, 변환엔 아직 안 씀) · 구간마다 고른 자막
-    var subtitle = SubtitleDraft()
-    var clipSubtitles: [Clip.ID: ClipSubtitle] = [:]
-    /// 변환 중·끝난 작업 (사이드바 맨 아래 진행 표시)
-    var job: EncodeJob?
-    /// 변환 전 예상 크기 (nil = 모름), 어림하는 중인지
-    var estimate: Int64?
-    var estimating = false
     /// 원본 정보 (변환 명령 만들 때)
     var metas: [URL: SourceMeta] = [:]
     var metasReady: Bool { sources.allSatisfy { metas[$0.url]?.height ?? 0 > 0 || metas[$0.url]?.hasAudio == true } }
-    private var estimateToken = 0
-    /// 타임라인에서 고른 구간. 고르면 그 원본과 범위를 연다
-    var selectedClipID: Clip.ID? {
-        didSet { if let id = selectedClipID, id != oldValue { load(id) } }
-    }
 
     // MARK: 지금 연 영상
     var url: URL?
@@ -50,8 +60,6 @@ final class AppModel {
     var rotation: Double = 0
     /// 미리보기로 듣는 소리 트랙 (원본의 몇 번째 소리 트랙)
     var listenTrack = 0
-    /// 자를 구간에 넣을 소리 트랙 (nil = 모두, [] = 소리 없이). 타임라인 구간을 고르면 그 구간의 값
-    var cutTracks: [Int]?
     /// 지금 연 영상의 소리 트랙들
     var audioTracks: [AudioTrack] { url.flatMap { metas[$0]?.audioTracks } ?? [] }
     var isPlaying = false
@@ -73,6 +81,7 @@ final class AppModel {
     var laneKeys: [Clip.ID: String] = [:]
 
     init() {
+        currentProjectID = projects.first?.id
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
@@ -105,15 +114,32 @@ final class AppModel {
 
     /// 사이드바에서 빼기 (타임라인에 이 영상 구간이 있으면 못 뺀다)
     /// 목록에서 제거: 그 영상의 구간도 타임라인에서 함께 제거한다 (화면에서 먼저 확인을 받는다)
+    /// 영상 목록은 모든 프로젝트가 같이 쓰므로, 그 영상을 쓰는 모든 프로젝트의 구간을 함께 제거한다
     func removeSource(_ source: Source) {
-        delete(Set(clips.filter { $0.url == source.url }.map(\.id)))
+        for p in projects {
+            let ids = Set(p.clips.filter { $0.url == source.url }.map(\.id))
+            guard !ids.isEmpty else { continue }
+            p.clips.removeAll { ids.contains($0.id) }
+            for id in ids {
+                laneImages[id] = nil; laneMakers[id] = nil; laneKeys[id] = nil
+                p.clipSubtitles[id] = nil
+            }
+            if let id = p.selectedClipID, ids.contains(id) { p.selectedClipID = nil }
+        }
         sources.removeAll { $0.id == source.id }
         sourceWaves[source.url] = nil
         if url == source.url { newSource() }
     }
 
-    func sourceInUse(_ source: Source) -> Bool { clips.contains { $0.url == source.url } }
+    /// 어느 프로젝트든 이 영상의 구간이 있는지
+    func sourceInUse(_ source: Source) -> Bool { projects.contains { $0.clips.contains { $0.url == source.url } } }
+    /// 지금 프로젝트의 이 영상 구간 수 (목록 "구간 n개")
     func clipCount(of url: URL) -> Int { clips.filter { $0.url == url }.count }
+    /// 모든 프로젝트의 이 영상 구간 수와, 그 구간이 있는 프로젝트 수 (목록에서 제거 확인)
+    func usage(of url: URL) -> (clips: Int, projects: Int) {
+        let counts = projects.map { $0.clips.filter { $0.url == url }.count }
+        return (counts.reduce(0, +), counts.filter { $0 > 0 }.count)
+    }
 
     /// 영상 목록 끌어 놓기: id 영상을 target 앞(또는 뒤)으로. 목록 순서는 정리용 (변환 순서는 타임라인)
     func moveSource(_ id: Source.ID, beside target: Source.ID, after: Bool) {
@@ -179,22 +205,27 @@ final class AppModel {
 
     /// 설정·구간이 바뀌면 예상 크기를 다시 (품질 기준은 시험 인코딩이라 잠깐 기다렸다가)
     func updateEstimate() {
-        estimateToken += 1
-        let token = estimateToken
-        guard !clips.isEmpty else { estimate = nil; estimating = false; return }
-        estimating = true
-        let delay = encode.videoCodec != .copy && encode.rateMode == .quality ? 0.8 : 0
+        // 어림은 시작한 프로젝트에 적는다 (그 사이 다른 프로젝트로 바꿔도)
+        let p = current
+        p.estimateToken += 1
+        let token = p.estimateToken
+        guard !p.clips.isEmpty else { p.estimate = nil; p.estimating = false; return }
+        p.estimating = true
+        let delay = p.encode.videoCodec != .copy && p.encode.rateMode == .quality ? 0.8 : 0
+        let clipsNow = encodeClips.filter { !isMissing($0.url) }
+        let settings = p.encode
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
-            guard token == estimateToken else { return }
-            SizeEstimate.estimate(clips: encodeClips.filter { !isMissing($0.url) }, settings: encode, metas: metas) { [self] bytes in
-                guard token == estimateToken else { return }
-                estimate = bytes
-                estimating = false
+            guard token == p.estimateToken else { return }
+            SizeEstimate.estimate(clips: clipsNow, settings: settings, metas: metas) { bytes in
+                guard token == p.estimateToken else { return }
+                p.estimate = bytes
+                p.estimating = false
             }
         }
     }
 
-    var isEncoding: Bool { job?.state == .running }
+    /// 지금 프로젝트가 변환 중이거나 기다리는 중 (변환 단추 대신 취소)
+    var isEncoding: Bool { job?.state == .running || job?.state == .waiting }
 
     /// 영상 변환하기. folder 를 주면 그 폴더에 (시험용), 아니면 설정의 저장 위치
     @discardableResult
@@ -225,8 +256,12 @@ final class AppModel {
                                       folder: { fixed ?? $0.deletingLastPathComponent() }, template: template)
         let job = EncodeJob(outputs: outputs, ffmpeg: EncodePlan.ffmpeg(for: encode))
         job.estimatedBytes = estimate
+        // 다른 프로젝트가 변환 중이면 줄을 서서 기다린다 (하드웨어 인코더가 하나라 겹치면 둘 다 느리다)
+        let wait = otherEncoding
+        if wait { job.state = .waiting }
+        job.onEnd = { [weak self] in DispatchQueue.main.async { self?.startNextWaiting() } }
         self.job = job
-        job.start()
+        if !wait { job.start() }
         return true
     }
 
@@ -262,49 +297,18 @@ final class AppModel {
         open(url)
     }
 
-    /// 파일 › 새 프로젝트: 불러온 영상·자른 구간·파형을 모두 비운다 (저장하지 않는 앱이라 이게 "처음부터")
-    /// 인코딩 설정은 그대로 둔다
-    func resetProject() {
-        guard !isEncoding else { return }
-        job = nil
-        estimate = nil
-        newSource()
-        clips = []
-        sources = []
-        sourceWaves = [:]  // 만드는 중인 파형은 목록에 영상이 없어서 스스로 멈춘다
-        laneImages = [:]
-        laneMakers = [:]
-        laneKeys = [:]
-        clipSubtitles = [:]
-        projectURL = nil
-        savedData = nil
-        sourceSizes = [:]
-        clampOverflow = false
-        pendingReplaceCheck = nil
-    }
-
-    var isEmptyProject: Bool { sources.isEmpty && clips.isEmpty }
+    /// 지금 프로젝트가 비었는지 (구간 없음, 저장한 적 없음)
+    var isEmptyProject: Bool { current.isEmpty }
 
     // MARK: 프로젝트 파일 (Project.swift)
-    /// 저장한 프로젝트 파일 (nil = 저장 전 새 프로젝트)
-    var projectURL: URL?
-    /// 마지막으로 저장(열기)한 내용 — 지금 내용과 다르면 저장 안 한 변경이 있다
-    var savedData: Data?
     /// 프로젝트 안내 창 (열기 실패, 영상 없음, 교체한 영상이 짧음 등)
     var projectError: String?
     /// 교체한 영상: 길이를 알게 되면 넘치는 구간을 알린다
     var pendingReplaceCheck: URL?
     /// 프로젝트에 적혀 있던 파일 크기 (영상을 찾지 못했을 때 다시 저장해도 남게)
-    var sourceSizes: [URL: Int64] = [:]
+    @ObservationIgnored var sourceSizes: [URL: Int64] = [:]
     /// 전환 효과 시트를 연 경계 (그 앞 구간)
     var editingTransition: Clip.ID?
-    /// 영상 길이를 넘는 구간을 영상 안쪽만 변환하기로 함 (변환 단추 위 안내에서 고름)
-    var clampOverflow = false
-
-    /// 파일 › 새 프로젝트 (⌘N): 저장 안 한 변경이 있으면 먼저 묻는다
-    func newProject() {
-        confirmDiscard { [weak self] in self?.resetProject() }
-    }
 
     /// 빈 상태로 (지금 연 영상을 목록에서 뺄 때)
     func newSource() {
@@ -312,7 +316,7 @@ final class AppModel {
         closeSource()
     }
 
-    private func closeSource() {
+    func closeSource() {
         engine?.pause()
         stopTimer()
         isPlaying = false
@@ -389,7 +393,7 @@ final class AppModel {
     }
 
     /// 타임라인에서 고른 구간: 원본이 이미 열려 있으면 범위만, 아니면 열면서
-    private func load(_ id: Clip.ID) {
+    func load(_ id: Clip.ID) {
         guard let clip = clips.first(where: { $0.id == id }) else { return }
         // 영상이 없는 구간은 고르기만 하고 열지 않는다 (목록에서 영상 교체…)
         guard !isMissing(clip.url) else { return }

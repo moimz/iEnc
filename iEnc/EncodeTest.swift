@@ -114,7 +114,7 @@ enum EncodeTest {
                     case .finished: "ok"
                     case .cancelled: "cancelled"
                     case .failed(let m): "FAIL: " + m.replacingOccurrences(of: "\n", with: " / ")
-                    case .running: "running"
+                    case .running, .waiting: "running"
                     }
                     let media = model.clips.reduce(0) { $0 + $1.length }
                     let line = [name, state, String(format: "%.2f", job.elapsed), String(format: "%.1fx", media / max(0.01, job.elapsed)),

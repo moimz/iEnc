@@ -21,7 +21,8 @@ struct ContentView: View {
             detail
         }
         .navigationTitle(model.projectTitle)
-        .navigationSubtitle(model.url?.lastPathComponent ?? "")
+        // 제목 자리는 프로젝트 단추가 대신한다 (창 이름은 Dock · 창 메뉴용으로만 남김)
+        .toolbar(removing: .title)
         .focusedSceneValue(\.appModel, model)
         // Finder 다음으로 열기 · Dock 에 끌어 놓기: 앱 대리자가 받아 둔 파일을 이 창이 가져간다
         .onAppear { takeOpened() }
@@ -64,6 +65,13 @@ struct ContentView: View {
                     .inspectorColumnWidth(310)
             }
             .toolbar {
+                // 제목 자리: 프로젝트 단추 (iSQL 서버 단추처럼 둥근 배경 없이, 본문 쪽 .toolbar 에 — Ai.md 8번 · 12번)
+                ToolbarItem(placement: .navigation) {
+                    ProjectSwitcher(model: model)
+                }
+                .sharedBackgroundVisibility(.hidden)
+                // 프로젝트 단추가 생기면 오른쪽 단추가 그 옆으로 붙는다 → 늘어나는 빈칸으로 오른쪽 끝에 (Ai/iSQL.md 툴바 규칙)
+                ToolbarSpacer(.flexible)
                 ToolbarItem(placement: .primaryAction) {
                     Button { showInfo.toggle() } label: {
                         Label("영상 정보", systemImage: "info.circle")
@@ -475,7 +483,8 @@ struct SourceSidebar: View {
             Button("제거", role: .destructive) { model.removeSource(source) }
             Button("취소", role: .cancel) { }
         } message: { source in
-            Text("이 영상의 구간 \(model.clipCount(of: source.url))개도 타임라인에서 제거됩니다.")
+            let use = model.usage(of: source.url)
+            Text(use.projects > 1 ? "프로젝트 \(use.projects)개에 있는 이 영상의 구간 \(use.clips)개도 함께 제거됩니다." : "이 영상의 구간 \(use.clips)개도 타임라인에서 제거됩니다.")
         }
 
         .overlay {

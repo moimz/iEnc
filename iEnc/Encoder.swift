@@ -17,6 +17,8 @@ struct SourceMeta {
     var bitRate = 0.0
     /// 자막 트랙들 (원본 순서)
     var subtitles: [SubtitleTrack] = []
+    /// 챕터(목차): 시각은 앱의 영상 시각 (파일 시작 시각을 뺀 값)
+    var chapters: [Chapter] = []
 
     /// 폰 영상 회전 표시 (시계 방향 0·90·180·270)
     var rotation = 0
@@ -47,6 +49,16 @@ struct SourceMeta {
             }
         }
         m.audioTracks = AudioTrack.list(ctx)
+        // 챕터: 구간에 맞게 잘라 결과물에 넣는다 (ffmpeg 에 맡기면 원본 끝까지의 목차가 그대로 붙어
+        // MP4 길이가 원본 길이로 보였다 — 2026-12-14 사용자 A.mp4: 11분 영상이 74분)
+        let startTime = ctx.pointee.start_time != ienc_nopts() ? Double(ctx.pointee.start_time) / Double(AV_TIME_BASE) : 0
+        for i in 0..<Int(ctx.pointee.nb_chapters) {
+            guard let ch = ctx.pointee.chapters[i] else { continue }
+            let tb = av_q2d(ch.pointee.time_base)
+            let start = Double(ch.pointee.start) * tb - startTime
+            let end = Double(ch.pointee.end) * tb - startTime
+            if end > start { m.chapters.append(Chapter(start: start, end: end, title: FF.tag(ch.pointee.metadata, "title"))) }
+        }
         for i in 0..<Int(ctx.pointee.nb_streams) {
             guard let par = ctx.pointee.streams[i]?.pointee.codecpar, par.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE else { continue }
             let st = ctx.pointee.streams[i]!
@@ -55,6 +67,48 @@ struct SourceMeta {
                                              forced: st.pointee.disposition & AV_DISPOSITION_FORCED != 0))
         }
         return m
+    }
+}
+
+/// 챕터(목차) 하나
+struct Chapter: Hashable {
+    var start: Double
+    var end: Double
+    var title: String?
+}
+
+/// 결과물의 챕터: 원본 챕터 중 구간과 겹치는 것만, 구간 시작 기준으로 당기고 구간 밖은 잘라서,
+/// 그 구간이 결과물에서 시작하는 자리(offset)만큼 민다. 영상 전체를 넣으면 원본 챕터가 그대로 남는다
+enum ChapterPlan {
+    static func chapters(_ segments: [(clip: Clip, offset: Double)], metas: [URL: SourceMeta]) -> [Chapter] {
+        var out: [Chapter] = []
+        for (clip, offset) in segments {
+            for ch in metas[clip.url]?.chapters ?? [] where ch.end > clip.start + 0.05 && ch.start < clip.end - 0.05 {
+                let s = max(ch.start, clip.start) - clip.start + offset
+                let e = min(ch.end, clip.end) - clip.start + offset
+                if e - s > 0.05 { out.append(Chapter(start: s, end: e, title: ch.title)) }
+            }
+        }
+        return out
+    }
+
+    /// ffmetadata 챕터 파일을 써서 입력 인자를 돌려준다 (없으면 nil). shift 는 출력 쪽 -ss 만큼 미리 더할 값
+    static func input(_ chapters: [Chapter], shift: Double = 0) -> (args: [String], file: URL)? {
+        guard !chapters.isEmpty else { return nil }
+        func esc(_ t: String) -> String {
+            var r = ""
+            for c in t { if "=;#\\\n".contains(c) { r.append("\\") }; r.append(c) }
+            return r
+        }
+        var text = ";FFMETADATA1\n"
+        for ch in chapters {
+            text += "[CHAPTER]\nTIMEBASE=1/1000\n"
+            text += "START=\(Int64(((ch.start + shift) * 1000).rounded()))\nEND=\(Int64(((ch.end + shift) * 1000).rounded()))\n"
+            if let t = ch.title { text += "title=\(esc(t))\n" }
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("iEnc-chapters-\(UUID().uuidString).txt")
+        guard (try? text.write(to: file, atomically: true, encoding: .utf8)) != nil else { return nil }
+        return (["-f", "ffmetadata", "-i", file.path], file)
     }
 }
 
@@ -414,7 +468,11 @@ enum EncodePlan {
                  "-ss", String(format: "%.3f", clip.start - pre)]
         if !mixedCopy { a += ["-t", String(format: "%.3f", clip.length)] }
         a += ["-i", clip.url.path]
+        // 챕터: 구간 안쪽만. 출력 -ss(pre)는 ffmpeg 가 챕터에서도 빼므로 미리 더해 둔다
+        let chapter = ChapterPlan.input(ChapterPlan.chapters([(clip: clip, offset: 0)], metas: [clip.url: meta]), shift: pre)
+        if let chapter { a += chapter.args }
         if mixedCopy { a += ["-ss", String(format: "%.3f", pre), "-t", String(format: "%.3f", clip.length)] }
+        a += ["-map_chapters", chapter == nil ? "-1" : "1"]
         a += ["-map", "0:v:0"]
         for k in tracks { a += ["-map", "0:a:\(k)"] }
         if e.videoCodec != .copy, let vf = videoFilter(e, meta: meta, all: all) { a += ["-vf", vf] }
@@ -430,7 +488,7 @@ enum EncodePlan {
         a += tracks.isEmpty ? ["-an"] : audioCodecArgs(e) + dispositionArgs(count: tracks.count)
         a += containerArgs(e)
         a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error", output.path]
-        return Output(url: output, args: a, duration: clip.length, notes: notes)
+        return Output(url: output, args: a, duration: clip.length, notes: notes, temp: chapter.map { [$0.file] } ?? [])
     }
 
     /// 다시 압축해 한 파일로: 구간마다 크기·비율·프레임률을 맞춘 뒤 concat 필터로 잇는다
@@ -448,6 +506,17 @@ enum EncodePlan {
         for c in clips {
             a += ["-noautorotate", "-ss", String(format: "%.3f", c.start), "-t", String(format: "%.3f", c.length), "-i", c.url.path]
         }
+        // 챕터: 구간마다 잘라, 그 구간이 결과물에서 시작하는 자리(겹치는 전환 효과 반영)만큼 밀어 이어 붙인다
+        var offsets: [Double] = []
+        var at = 0.0
+        for (k, c) in clips.enumerated() {
+            if k > 0 { at -= joinedOverlap(clips[k - 1], c) }
+            offsets.append(at)
+            at += c.length
+        }
+        let chapter = ChapterPlan.input(ChapterPlan.chapters(zip(clips, offsets).map { (clip: $0.0, offset: $0.1) }, metas: metas))
+        if let chapter { a += chapter.args }
+        a += ["-map_chapters", chapter == nil ? "-1" : "\(clips.count)"]
         var graph: [String] = []
         for (i, c) in clips.enumerated() {
             let meta = metas[c.url] ?? SourceMeta()
@@ -556,7 +625,7 @@ enum EncodePlan {
         a += ["-progress", "pipe:1", "-nostats", "-loglevel", "error", output.path]
         var notes: [String] = []
         if e.audioCodec == .copy { notes.append("한 파일로 합칠 땐 소리를 AAC 로 다시 압축합니다") }
-        return Output(url: output, args: a, duration: joinedLength(clips), notes: notes)
+        return Output(url: output, args: a, duration: joinedLength(clips), notes: notes, temp: chapter.map { [$0.file] } ?? [])
     }
 
     /// 경계에서 실제로 겹칠 길이: 효과 길이를 앞뒤 구간 길이의 90% 안으로
@@ -596,7 +665,14 @@ enum EncodePlan {
             "file '\(c.url.path.replacingOccurrences(of: "'", with: "'\\''"))'\ninpoint \(String(format: "%.3f", c.start))\noutpoint \(String(format: "%.3f", c.end))"
         }.joined(separator: "\n")
         try? text.write(to: list, atomically: true, encoding: .utf8)
-        var a = ["-hide_banner", "-nostdin", "-y"] + threadArgs() + ["-f", "concat", "-safe", "0", "-i", list.path, "-map", "0:v:0"]
+        var a = ["-hide_banner", "-nostdin", "-y"] + threadArgs() + ["-f", "concat", "-safe", "0", "-i", list.path]
+        // 챕터: 구간마다 잘라 이어 붙인 자리만큼 밀어서 (원본 그대로는 키프레임 때문에 시작이 조금 당겨질 수 있다)
+        var offsets: [Double] = []
+        var at = 0.0
+        for c in clips { offsets.append(at); at += c.length }
+        let chapter = ChapterPlan.input(ChapterPlan.chapters(zip(clips, offsets).map { (clip: $0.0, offset: $0.1) }, metas: metas))
+        if let chapter { a += chapter.args }
+        a += ["-map_chapters", chapter == nil ? "-1" : "1", "-map", "0:v:0"]
         // 이어 붙인 입력의 스트림은 첫 파일을 따른다 → 소리 트랙도 첫 구간의 선택대로
         let tracks = clips.first.map { audioTracks($0, meta: metas[$0.url] ?? SourceMeta(), settings: e) } ?? []
         for k in tracks { a += ["-map", "0:a:\(k)"] }
@@ -607,14 +683,15 @@ enum EncodePlan {
         var notes = ["원본 그대로 합치기는 같은 코덱·해상도 영상끼리만 됩니다"]
         if Set(clips.map { $0.audioTracks }).count > 1 { notes.append("원본 그대로 합치기는 소리 트랙을 첫 구간의 선택대로 넣습니다") }
         if clips.contains(where: { $0.gain != 0 }) && e.audioCodec == .copy { notes.append("소리 '원본 그대로' 라 구간 음량은 적용하지 않았습니다") }
-        return Output(url: output, args: a, duration: clips.reduce(0) { $0 + $1.length }, notes: notes, temp: [list])
+        return Output(url: output, args: a, duration: clips.reduce(0) { $0 + $1.length }, notes: notes, temp: [list] + (chapter.map { [$0.file] } ?? []))
     }
 }
 
 /// 변환 실행: 만들 파일을 차례로 ffmpeg 로 만들며 진행률·시간·크기를 알린다. 취소하면 만들던 파일은 지운다
 @Observable
 final class EncodeJob {
-    enum State: Equatable { case running, finished, cancelled, failed(String) }
+    /// waiting = 다른 프로젝트의 변환이 끝나길 기다림 (하드웨어 인코더가 하나라 겹치면 둘 다 느려서 줄을 세운다)
+    enum State: Equatable { case waiting, running, finished, cancelled, failed(String) }
 
     let outputs: [EncodePlan.Output]
     let totalDuration: Double
@@ -634,7 +711,11 @@ final class EncodeJob {
     }
     private var pausedAt: Date?
     private var pausedTotal = 0.0
-    var state = State.running
+    var state = State.running {
+        didSet { if oldValue == .running && state != .running { onEnd?() } }
+    }
+    /// 변환이 끝나면(완료·취소·실패) 부른다 — 기다리던 다음 프로젝트를 시작할 때
+    @ObservationIgnored var onEnd: (() -> Void)?
     /// 0~1
     var progress = 0.0
     var fileIndex = 0
@@ -662,12 +743,14 @@ final class EncodeJob {
     var producedFiles: [URL] { Array(outputs.prefix(state == .finished ? outputs.count : fileIndex).map(\.url)) }
 
     func start() {
+        state = .running
         started = Date()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
         runNext()
     }
 
     func cancel() {
+        if state == .waiting { state = .cancelled; return }
         guard state == .running else { return }
         if paused { paused = false }  // 멈춘 프로세스는 신호를 못 받으니 먼저 깨운다
         state = .cancelled

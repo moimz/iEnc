@@ -213,6 +213,12 @@ private struct JobStatus: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             switch job.state {
+            case .waiting:
+                // 다른 프로젝트의 변환이 끝나면 저절로 시작한다
+                Label("대기 중 — 다른 프로젝트의 변환이 끝나면 시작합니다", systemImage: "clock")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             case .running:
                 HStack {
                     Text((job.paused ? "일시 정지" : "변환 중") + (job.outputs.count > 1 ? " (\(job.fileIndex + 1)/\(job.outputs.count))" : ""))

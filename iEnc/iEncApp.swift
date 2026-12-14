@@ -82,11 +82,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model = Self.model, model.isDirty else { return .terminateNow }
+        guard let model = Self.model, model.projects.contains(where: { model.isDirty($0) }) else { return .terminateNow }
         // 고른 단추대로 답한다: 저장(성공)·저장 안 함 → 끝냄, 취소·저장 실패 → 안 끝냄
         // (예전엔 창을 띄우자마자 "아직 바뀐 게 있으니 취소"로 먼저 답해 버려, 저장 안 함을 눌러도 안 꺼졌다 — 2026-12-12 사용자)
-        model.confirmDiscard(then: { NSApp.reply(toApplicationShouldTerminate: true) },
-                             cancelled: { NSApp.reply(toApplicationShouldTerminate: false) })
+        // 저장 안 한 프로젝트마다 차례로 묻는다
+        model.confirmDiscardAll(then: { NSApp.reply(toApplicationShouldTerminate: true) },
+                                cancelled: { NSApp.reply(toApplicationShouldTerminate: false) })
         return .terminateLater
     }
 }
@@ -241,6 +242,9 @@ private struct NewProjectButton: View {
             }
         }
         .disabled(model == nil)
+        // ⌘W 는 창 닫기라 단축키 없이 (제목 막대 프로젝트 단추에도 있음)
+        Button("프로젝트 닫기") { model?.closeProject() }
+            .disabled(model == nil || (model?.projects.count == 1 && model?.isEmptyProject == true))
     }
 }
 

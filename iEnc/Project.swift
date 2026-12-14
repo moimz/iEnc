@@ -83,15 +83,17 @@ extension EncodeSettings {
 
 extension AppModel {
     /// 지금 상태를 프로젝트 파일 내용으로 (키 순서 고정 — 바뀐 것이 있는지 비교에도 쓴다)
-    func projectData() -> Data {
+    /// p 를 주면 그 프로젝트, 아니면 지금 프로젝트 (그리는 도중에도 부르므로 상태를 바꾸지 않는다)
+    func projectData(_ project: ProjectState? = nil) -> Data {
+        let p = project ?? current
         var file = ProjectFile()
-        file.sources = sources.map { s in
-            let size = (try? FileManager.default.attributesOfItem(atPath: s.url.path)[.size] as? Int64) ?? nil
-            return .init(path: s.url.path, size: size ?? sourceSizes[s.url], duration: s.duration > 0 ? s.duration : nil)
+        let used = sources.filter { s in p.clips.contains { $0.url == s.url } }
+        file.sources = used.map { s in
+            .init(path: s.url.path, size: fileSize(s.url), duration: s.duration > 0 ? s.duration : nil)
         }
-        file.clips = clips.compactMap { c in
-            guard let i = sources.firstIndex(where: { $0.url == c.url }) else { return nil }
-            let sub = clipSubtitles[c.id]
+        file.clips = p.clips.compactMap { c in
+            guard let i = used.firstIndex(where: { $0.url == c.url }) else { return nil }
+            let sub = p.clipSubtitles[c.id]
             let t = c.transition
             return .init(source: i, start: c.start, end: c.end, gain: c.gain == 0 ? nil : c.gain, audioTracks: c.audioTracks,
                          subtitleTracks: sub?.tracks, externalSubtitle: sub?.external?.path,
@@ -99,18 +101,26 @@ extension AppModel {
                              : .init(audio: t.audio.rawValue, video: t.video.rawValue, audioDuration: t.audioDuration,
                                      videoDuration: t.videoDuration, linked: t.linked))
         }
-        file.encode = encode.projectValues
-        file.subtitleEnabled = subtitle.enabled
-        file.subtitleMode = "\(subtitle.mode)"
-        file.selected = selectedClipID.flatMap { id in clips.firstIndex { $0.id == id } }
+        file.encode = p.encode.projectValues
+        file.subtitleEnabled = p.subtitle.enabled
+        file.subtitleMode = "\(p.subtitle.mode)"
+        file.selected = p.selectedClipID.flatMap { id in p.clips.firstIndex { $0.id == id } }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return (try? encoder.encode(file)) ?? Data()
     }
 
+    /// 영상 파일 크기 (한 번 재면 기억 — 그릴 때마다 NAS 를 읽지 않게)
+    func fileSize(_ url: URL) -> Int64? {
+        if let size = sourceSizes[url] { return size }
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? nil else { return nil }
+        sourceSizes[url] = size
+        return size
+    }
+
     /// 저장하지 않은 변경이 있는지 (영상·구간이 없는 빈 새 프로젝트는 아님)
     var isDirty: Bool {
-        if projectURL == nil && sources.isEmpty && clips.isEmpty { return false }
+        if projectURL == nil && clips.isEmpty { return false }
         return projectData() != savedData
     }
 
@@ -155,19 +165,21 @@ extension AppModel {
 
     /// 파일 › 프로젝트 열기… (⇧⌘O): 파일 고르기
     func chooseProject() {
-        confirmDiscard { [weak self] in
-            let panel = NSOpenPanel()
-            panel.allowedContentTypes = [.iencProject]
-            panel.allowsMultipleSelection = false
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            self?.loadProject(url)
-        }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.iencProject]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openProject(url)
     }
 
-    /// Finder 에서 연 .ienc · 최근 프로젝트: 저장 안 한 변경이 있으면 먼저 묻는다
+    /// Finder 에서 연 .ienc · 최근 프로젝트 · 프로젝트 열기: 이미 열려 있으면 그 프로젝트로, 아니면 새로 연다
+    /// (지금 프로젝트가 비어 있으면 그 자리에)
     func openProject(_ url: URL) {
-        guard url != projectURL || isDirty else { return }
-        confirmDiscard { [weak self] in self?.loadProject(url) }
+        if let open = projects.first(where: { $0.projectURL?.standardizedFileURL == url.standardizedFileURL }) {
+            switchProject(open)
+            return
+        }
+        loadProject(url)
     }
 
     /// 파일을 읽어 지금 프로젝트를 바꾼다. 깨진 파일은 반쯤 열지 않고 알린다 (저장해서 더 망가뜨리지 않게)
@@ -181,7 +193,13 @@ extension AppModel {
             projectError = "이 프로젝트는 더 새 버전의 iEnc 로 만들었습니다. iEnc 를 업데이트한 뒤 여세요."
             return
         }
-        resetProject()
+        // 지금 프로젝트가 비어 있고 변환도 안 하면 그 자리에, 아니면 새 프로젝트를 더해 그쪽으로
+        if !(current.isEmpty && current.job == nil) {
+            let p = ProjectState(encode: encode)
+            projects.append(p)
+            switchProject(p)
+        }
+        clearCurrent()
         encode.apply(file.encode)
         subtitle.enabled = file.subtitleEnabled ?? false
         subtitle.mode = SubtitleDraft.Mode.allCases.first { "\($0)" == file.subtitleMode } ?? .track
@@ -221,13 +239,117 @@ extension AppModel {
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
         if let n = file.selected, clips.indices.contains(n), !isMissing(clips[n].url) {
             selectedClipID = clips[n].id
-        } else if let first = sources.first(where: { !$0.missing }) {
+        } else if let first = sources.first(where: { s in !s.missing && clips.contains { $0.url == s.url } }) {
             open(first.url)
+        } else {
+            closeSource()
         }
-        let missing = sources.filter(\.missing).count
+        let missing = sources.filter { s in s.missing && clips.contains { $0.url == s.url } }.count
         if missing > 0 {
             projectError = "영상 \(missing)개를 찾을 수 없습니다.\n목록에서 \"영상 없음\" 영상을 오른쪽 클릭해 영상 교체…로 다른 파일을 지정하세요. 구간 정보는 그대로 남아 있습니다."
         }
+    }
+
+    // MARK: 열린 프로젝트 (제목 막대 프로젝트 단추)
+
+    /// 프로젝트 p 에 저장 안 한 변경이 있는지
+    func isDirty(_ p: ProjectState) -> Bool {
+        if p.projectURL == nil && p.clips.isEmpty { return false }
+        return projectData(p) != p.savedData
+    }
+
+    /// 다른 프로젝트로 바꾼다: 보던 영상·구간은 기억해 두고, 그 프로젝트에서 고르던 구간(없으면 보던 영상)을 다시 연다
+    func switchProject(_ p: ProjectState) {
+        guard p.id != currentProjectID, projects.contains(where: { $0.id == p.id }) else { return }
+        if isPlaying { pause() }
+        if let url { current.lastView = (url, inPoint, outPoint, position) }
+        currentProjectID = p.id
+        if let id = p.selectedClipID, let c = p.clips.first(where: { $0.id == id }), !isMissing(c.url) {
+            load(id)
+        } else if let v = p.lastView, sources.contains(where: { $0.url == v.url && !$0.missing }) {
+            if v.url == url && duration > 0 {
+                inPoint = v.inPoint
+                outPoint = v.outPoint
+                seek(v.position)
+            } else {
+                open(v.url, range: (v.inPoint, v.outPoint))
+            }
+        } else {
+            closeSource()
+        }
+        updateEstimate()
+    }
+
+    /// 파일 › 새 프로젝트 (⌘N): 새 프로젝트를 더해 그쪽으로 (지금 프로젝트가 비어 있으면 그대로). 인코딩 설정은 이어받는다
+    func newProject() {
+        guard !(current.isEmpty && current.job == nil) else { return }
+        let p = ProjectState(encode: encode)
+        projects.append(p)
+        switchProject(p)
+    }
+
+    /// 지금 프로젝트를 비운다 (영상 목록은 그대로 — 모든 프로젝트가 같이 쓴다)
+    func clearCurrent() {
+        for c in clips { laneImages[c.id] = nil; laneMakers[c.id] = nil; laneKeys[c.id] = nil }
+        let p = current
+        p.clips = []
+        p.clipSubtitles = [:]
+        p.job = nil
+        p.estimate = nil
+        p.projectURL = nil
+        p.savedData = nil
+        p.clampOverflow = false
+        p.selectedClipID = nil
+        p.cutTracks = nil
+        p.lastView = nil
+    }
+
+    /// 프로젝트 닫기: 변환 중이면 취소할지, 저장 안 했으면 저장할지 묻고 닫는다. 마지막 하나면 빈 새 프로젝트로
+    func closeProject() {
+        let p = current
+        let close = { [weak self] in
+            guard let self else { return }
+            p.job?.cancel()
+            guard let i = self.projects.firstIndex(where: { $0.id == p.id }) else { return }
+            if self.projects.count == 1 {
+                self.closeSource()
+                self.clearCurrent()
+                return
+            }
+            let next = self.projects[i == self.projects.count - 1 ? i - 1 : i + 1]
+            self.switchProject(next)
+            self.projects.remove(at: i)
+        }
+        let ask = { [weak self] in self?.confirmDiscard(then: close) }
+        guard let job = p.job, job.state == .running || job.state == .waiting else { ask(); return }
+        let alert = NSAlert()
+        alert.messageText = "\(projectTitle)의 변환을 취소하고 닫을까요?"
+        alert.informativeText = "만들던 파일은 지워집니다."
+        alert.addButton(withTitle: "변환 취소 후 닫기")
+        alert.addButton(withTitle: "취소")
+        let handle: (NSApplication.ModalResponse) -> Void = { if $0 == .alertFirstButtonReturn { ask() } }
+        if let window = NSApp.keyWindow { alert.beginSheetModal(for: window, completionHandler: handle) } else { handle(alert.runModal()) }
+    }
+
+    /// 앱을 끌 때: 저장 안 한 프로젝트마다 차례로 그 프로젝트로 바꿔 묻는다. 하나라도 취소하면 cancelled
+    func confirmDiscardAll(then done: @escaping () -> Void, cancelled: @escaping () -> Void) {
+        let dirty = projects.filter { isDirty($0) }
+        func step(_ i: Int) {
+            guard i < dirty.count else { done(); return }
+            switchProject(dirty[i])
+            confirmDiscard(then: { step(i + 1) }, cancelled: cancelled)
+        }
+        step(0)
+    }
+
+    /// 다른 프로젝트가 변환 중인지 (그러면 새 변환은 기다린다)
+    var otherEncoding: Bool { projects.contains { $0.id != currentProjectID && $0.job?.state == .running } }
+
+    /// 변환이 하나 끝나면 기다리던 다음 프로젝트의 변환을 시작한다 (목록 순서대로)
+    func startNextWaiting() {
+        guard !projects.contains(where: { $0.job?.state == .running }),
+              let next = projects.first(where: { $0.job?.state == .waiting })?.job else { return }
+        next.start()
     }
 
     func isMissing(_ url: URL) -> Bool { sources.first { $0.url == url }?.missing == true }
